@@ -1,0 +1,25 @@
+namespace load_probe.partial
+
+@derive(Copy, std.Json)
+priv struct Report { granted: u64, remaining: u64, reset_ms: u64, retry_after_ms: u64 }
+
+pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, tls.Disabled } {
+        let args = std.os.args()
+        if args.len() != 3 && args.len() != 4 { return 2 }
+        let requested = std.num.parse_u64(args[2])?
+        let c = redis.Client.connect_url(args[0])?
+        defer c.close()
+        let policy = blood_ratelimit.RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 }
+        if args.len() == 4 {
+            if args[3] != "must-unavailable" { return 2 }
+            let result = try blood_ratelimit.consume_rate_at_most(mut c, args[1], "same", policy, requested)
+            if result != .Err(blood_ratelimit.Error.Unavailable) { return 3 }
+            std.sys.Stdio.write_out("Unavailable")?
+            return 0
+        }
+        let decision = blood_ratelimit.consume_rate_at_most(mut c, args[1], "same", policy, requested)?
+        std.sys.Stdio.write_out(std.json.encode(Report { granted: decision.granted, remaining: decision.remaining, reset_ms: decision.reset_ms, retry_after_ms: decision.retry_after_ms }))?
+        0
+    }
+}

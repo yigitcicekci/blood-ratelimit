@@ -1,0 +1,19 @@
+namespace blood_ratelimit
+
+/// Atomic whole-token grant of at most the requested number of tokens.
+/// remaining/reset reflect actual state; retry_after_ms is nonzero only when
+/// no token was granted and describes the earliest availability of one token.
+@derive(Copy, Eq, Show)
+pub struct PartialQuotaDecision {
+    pub granted: u64,
+    pub remaining: u64,
+    pub reset_ms: u64,
+    pub retry_after_ms: u64,
+}
+
+/// Consume the available whole tokens, at most requested (clamped to burst).
+/// Shares the existing continuous v2 key; zero grants do not mutate it.
+pub fn consume_rate_at_most(mut client: redis.Client, scope: str, identity: str, policy: RatePolicy, requested: u64) -> PartialQuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let prepared = prepare_budget(scope, identity, .Rate(policy), std.num.min(requested, policy.burst))?
+    consume_partial_prepared(mut client, prepared)?
+}

@@ -1,7 +1,7 @@
 # Public API and stored-state contract
 
-This v0.9 candidate extends the v0.8 compatibility baseline with opt-in v5
-exact sliding and v6 guarded fixed policies. It is not a declaration that
+This v0.9 candidate extends the v0.8 compatibility baseline with opt-in partial
+continuous admission, v5 exact sliding and v6 guarded fixed policies. It is not a declaration that
 Blood or this library is production-ready. The compiler and its standard packages are pinned
 to Blood 0.0.30; upstream pre-alpha compatibility and unaudited transport caveats
 still apply. See [operations](OPERATIONS.md) before deploying.
@@ -18,7 +18,8 @@ possible and must be documented with an upgrade plan.
 |---|---|
 | `consume` | Fixed legacy policy and unit weight; `Decision` |
 | `consume_weighted` | Fixed policy and explicit weight; `QuotaDecision` |
-| `consume_rate` | `RatePolicy { tokens, period_ms, burst }` and weight; `QuotaDecision` |
+| `consume_rate` | `RatePolicy { tokens, period_ms, burst }` and exact weight; `QuotaDecision` |
+| `consume_rate_at_most` | Same `RatePolicy`, trusted scope/identity and positive requested amount; `PartialQuotaDecision { granted, remaining, reset_ms, retry_after_ms }`; standalone, shares v2 state |
 | `consume_sliding` | `SlidingPolicy { limit, window_ms }` and weight; `QuotaDecision` |
 | `consume_exact_sliding`, `peek_exact_sliding` | `ExactSlidingPolicy { limit, window_ms }` and weight; `QuotaDecision` or noncharging `BudgetDecision`; standalone, not part of `BudgetPolicy` |
 | `reset_exact_sliding`, `cluster_slot_exact_sliding` | Authorized exact v5 key deletion (`ResetOutcome`) or pure exact-key slot calculation (`u16`) |
@@ -38,13 +39,14 @@ possible and must be documented with an upgrade plan.
 
 For exact signatures and required capabilities see the
 [core source](../pkg/limiter/lib.blood), [exact sliding source](../pkg/limiter/exact_sliding.blood),
-[guarded source](../pkg/limiter/guarded.blood) and [installation](INSTALL.md). See authorized
-[reset](RESET.md), [dynamic](DYNAMIC.md), [exact sliding log](EXACT_SLIDING.md), [guarded fixed windows](GUARDED.md),
+[guarded source](../pkg/limiter/guarded.blood), [partial source](../pkg/limiter/partial.blood) and [installation](INSTALL.md). See authorized
+[reset](RESET.md), [dynamic](DYNAMIC.md), [partial continuous admission](PARTIAL.md),
+[exact sliding log](EXACT_SLIDING.md), [guarded fixed windows](GUARDED.md),
 [topology](TOPOLOGY.md) and [metrics](METRICS.md) usage. The core accepts a
 caller-owned upstream
 `redis.Client`; the application controls client lifecycle and thread/task safety.
 
-**Semantics** (existing v1–v4 behavior unchanged from v0.7; v5/v6 are additive):
+**Semantics** (existing v1–v4 behavior unchanged from v0.7; partial v2 and v5/v6 are additive):
 
 - All quota numbers count whole units/points; all time fields are relative
   milliseconds, never Unix timestamps. `Decision` retains the legacy three
@@ -62,6 +64,17 @@ caller-owned upstream
   error is not transaction rollback. A read-only peek verifies available quota
   but never authorizes an action or extends/creates quota state. The read-only
   command may populate the datastore's script cache.
+- Partial continuous v2 is an opt-in single-budget atomic whole-token grant.
+  Requested amount must be positive and clamps to burst. This does not alter
+  strict `consume_rate` validation or the all-or-nothing combined API.
+  `PartialQuotaDecision.granted` is the confirmed grant (possibly zero);
+  perform no more than granted. Remaining is the available whole-token count
+  and reset is the time to refill fully, reflecting actual v2 state after the operation. Any positive grant has retry zero; zero grant does not
+  mutate stored debt or extend TTL and returns the delay until one token is
+  available. Same v2 key, integer debt/timestamp and TTL as the strict API,
+  read-only peek, combined admission and reset. No peek-then-consume, reservation,
+  refund, or automatic replay of uncertain writes. A failed write response
+  does not establish a zero grant. See [partial contract](PARTIAL.md).
 - Exact sliding counts whole-unit events in the Redis-time millisecond window
   `(now - window_ms, now]`. Limit 1–1,024, window 1–86,400,000 ms, positive
   weight ≤ limit. Equal timestamps merge; remaining is available quota after
@@ -120,7 +133,7 @@ zero; all numeric policy inputs are validated and bounded.
 | Namespace | Key | Value | Retention |
 |---|---|---|---|
 | v1 static fixed | `blood-rl:v1:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | charged count | first admission starts fixed TTL; no extension |
-| v2 static rate | `blood-rl:v2:rate:<scope_len>:<scope>:<tokens>:<period_ms>:<burst>:<identity>` | `debt:last_ms`; debt in integer token-period units, last_ms Redis time | TTL = ceil(debt / tokens) at writing; full refill horizon <= 1 day |
+| v2 static rate (exact and partial) | `blood-rl:v2:rate:<scope_len>:<scope>:<tokens>:<period_ms>:<burst>:<identity>` | `debt:last_ms`; debt in integer token-period units, last_ms Redis time | TTL = ceil(debt / tokens) at writing; full refill horizon <= 1 day |
 | v3 static sliding | `blood-rl:v3:sliding:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | `last_ms:previous:current`; last_ms Redis time | Until current and previous epoch buckets no longer contribute; <= 2 windows |
 | v4 dynamic policy | `blood-rl:v4:policy:<scope_len>:<scope>:<policy_id>` | `revision:limit:window_ms` | persistent, no TTL |
 | v4 dynamic counter | `blood-rl:v4:fixed:<scope_len>:<scope>:<policy_id_len>:<policy_id>:<identity>` | charged count (can exceed a now-lowered limit) | fixed TTL from first charge, no extension |
@@ -159,8 +172,11 @@ than silently swapping static policy configuration.
 ## Rolling upgrade and rollback
 
 v0.9 preserves the v0.8/v0.7 v1–v4 data schema, policy semantics, API
-behavior and upstream pins. The v5 exact and v6 guarded algorithms are opt-in new key
-families; older binaries lacking the respective policy cannot enforce them.
+behavior and upstream pins. The opt-in partial continuous operation shares
+the same v2 key and integer debt/TTL representation, so older exact-weight
+clients can continue strict admissions against that same state and do not need
+a key migration. They do not expose the new partial API. The v5 exact and v6
+guarded algorithms are opt-in new key families; older binaries lacking the respective policy cannot enforce them.
 Do not silently swap a live existing quota to either new family or let old
 clients authorize a new-only path. Coordinate cutover/wait-out or migration
 and rollback explicitly; use the existing policy path during mixed
@@ -170,7 +186,9 @@ source (`3a4bc5cd9e8590c81e3ee1308a11d5a21fe83525`) and the candidate
 separately. On each owned Redis/Valkey instance it seeds real old state,
 adopts it with the candidate, rolls back to the old client, checks exact stored
 values, live TTLs, policy revision, denial nonmutation, exact resets and mixed
-old/new contention. There is no simulated or manually fabricated old state.
+old/new contention. The same old probe is used by the partial fixture: old
+strict v2 admission, new partial grant against existing debt, then old strict
+admission again. No fabricated old state or separate partial key is used.
 
 Before a fleet upgrade, run that fixture and application-specific integration
 tests on your chosen versions. Keep scope/identity derivation, policy and

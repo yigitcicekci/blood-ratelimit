@@ -4,7 +4,7 @@ Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis
 
 ## Packages
 
-- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), sliding window counter, bounded exact sliding log, opt-in guarded fixed windows, read-only quota inspection, dynamic fixed-window policies, trusted-administrator reset, atomic multi-budget admission, caller-owned Cluster/Sentinel topology helpers, opt-in metrics and verified TLS connection construction.
+- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), optional atomic partial continuous grants, sliding window counter, bounded exact sliding log, opt-in guarded fixed windows, read-only quota inspection, dynamic fixed-window policies, trusted-administrator reset, atomic multi-budget admission, caller-owned Cluster/Sentinel topology helpers, opt-in metrics and verified TLS connection construction.
 - `blood_ratelimit_http` (`pkg/http_adapter`): optional HTTP response adapter backed by Blood's official HTTP package. The core does not depend on HTTP or a native TLS provider.
 
 ## Install from Git
@@ -37,7 +37,17 @@ let smooth = blood_ratelimit.consume_rate(mut client, "search", opaque_actor, po
 
 API excerpts assume a caller-managed `redis.Client`, an explicitly supplied `tls.Tls` service, and an opaque actor identifier (not a credential or a raw IP/user ID). See the tested native examples for full source and manifests.
 
-The weighted and continuous APIs return `QuotaDecision { allowed, remaining, reset_ms, retry_after_ms }`. Reset is **relative**, not a Unix timestamp. For smooth budgets it is time to refill fully; retry time is time until the requested weight fits. Denials do not write or extend expiry. A 0 ms fixed-window denial is possible at the expiry boundary; HTTP rounds Retry-After upward, with minimum 1 second.
+The strict weighted and continuous admission APIs return `QuotaDecision { allowed, remaining, reset_ms, retry_after_ms }`. Reset is **relative**, not a Unix timestamp. For smooth budgets it is time to refill fully; retry time is time until the requested weight fits. Denials do not write or extend expiry. A 0 ms fixed-window denial is possible at the expiry boundary; HTTP rounds Retry-After upward, with minimum 1 second.
+
+### Atomic partial continuous grants (opt-in)
+
+```blood
+let policy = blood_ratelimit.RatePolicy { tokens: 1, period_ms: 1000, burst: 10 }
+let decision = blood_ratelimit.consume_rate_at_most(mut client, "requests", opaque_actor, policy, 7)?
+// Perform at most decision.granted units of the protected operation.
+```
+
+The standalone `consume_rate_at_most` atomically grants as many available whole tokens as possible, up to the positive requested amount (clamped to burst). The existing strict `consume_rate` still rejects a weight above burst. `PartialQuotaDecision { granted, remaining, reset_ms, retry_after_ms }` reports confirmed actual state. Any positive grant has retry zero; a zero grant makes no state or TTL change and retry is the time until one whole token is available. Both APIs use the **same v2 continuous quota key, integer debt and TTL**; no new policy namespace or migration is required. This is not peek-then-consume and does not introduce partial multi-budget admission, a refund, or a reservation. Only execute the confirmed grant, and never assume zero or retry a lost write response. See [partial continuous admission](docs/PARTIAL.md).
 
 ### Sliding Window Counter
 
@@ -99,7 +109,7 @@ Multi-key admission uses `redis.acl_check_cmd` (Redis 7.0+); this release is tes
 
 - Fixed windows begin at the first admitted request, preserve the v1 key/counter layout, and automatically expire.
 - The rate budget uses a GCRA-equivalent virtual debt: each token costs `period_ms` integer units; Redis server time decays debt by `tokens` units per millisecond. This is mathematically equivalent to a continuously replenished token bucket at millisecond resolution. One engine, no duplicate token-bucket/GCRA code or floating-point state. It uses a separate versioned key.
-- Weights are positive and cannot exceed the fixed limit or configured burst. Fixed limit <=1e9, period/window <=86,400,000 ms. Continuous rate and burst <=1e6; the full refill horizon is at most one day. All intermediate integer values are within the exact integer range of Redis's Lua numbers.
+- Exact-weight API weights are positive and cannot exceed the fixed limit or configured burst; the optional partial continuous API clamps a positive request to burst. Fixed limit <=1e9, period/window <=86,400,000 ms. Continuous rate and burst <=1e6; the full refill horizon is at most one day. All intermediate integer values are within the exact integer range of Redis's Lua numbers.
 - Scope (1–64 bytes) and opaque identity (1–128 bytes) are caller-provided bounded identifiers and are stored verbatim in Redis keys; the library does not hash them. Derive tenant-scoped opaque identifiers in the application (e.g. keyed HMAC for guessable inputs), and never pass credentials or raw personal identifiers. Different policies are isolated. A policy configuration change intentionally creates a new budget. Deploy a change deliberately; never trust an arbitrary client-provided scope or weight.
 - Existing malformed counters, missing expiry, inconsistent smooth-budget TTL, future stored timestamps (clock rollback), and unexpected protocol replies fail closed while the state still exists. The fixed-window v1 counter alone cannot detect a manually shortened live TTL; expiry or missing state still cannot be distinguished from a legitimate fresh window. I/O error or ambiguous write returns `Unavailable`; do not automatically replay a mutation.
 - Redis is the authority. There is no SQL or local-memory fallback. Eviction/loss of committed state may restart a budget; fixed-window boundaries and upstream server clock jumps have documented limitations. Use dedicated noeviction capacity and explicit recovery policy for strict limits. Automatic Cluster/Sentinel routing, failover/partition correctness, eviction safety and exact global guarantees are **not** claimed.

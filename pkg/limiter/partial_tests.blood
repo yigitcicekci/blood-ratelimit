@@ -1,0 +1,86 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "partial continuous admission shares weighted rate state and preserves denied bytes" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let a = redis.Client.connect_url(url)?
+        defer a.close()
+        let b = redis.Client.connect_url(url)?
+        defer b.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 }
+        let key = "blood-rl:v2:rate:${scope.len()}:$scope:1:60000:10:actor"
+        assert consume_rate(mut a, scope, "actor", policy, 6)?.allowed
+        let take = consume_rate_at_most(mut b, scope, "actor", policy, 7)?
+        assert take.granted == 4 && take.remaining == 0 && take.reset_ms > 0 && take.retry_after_ms == 0
+        let bytes = b.get_str(key)?
+        let ttl = b.pttl(key)?
+        let deny = consume_rate_at_most(mut a, scope, "actor", policy, 3)?
+        assert deny.granted == 0 && deny.remaining == 0 && deny.retry_after_ms > 0 && deny.retry_after_ms <= 60_000
+        assert !consume_rate(mut b, scope, "actor", policy, 1)?.allowed
+        assert a.get_str(key)? == bytes && a.pttl(key)? <= ttl
+        let identity = "other"
+        let clamped = consume_rate_at_most(mut a, scope, identity, policy, std.u64.MAX)?
+        assert clamped.granted == 10 && clamped.remaining == 0 && clamped.reset_ms == 600_000 && clamped.retry_after_ms == 0
+        assert (try consume_rate(mut a, scope, identity, policy, 11)) == .Err(Error.InvalidPolicy)
+        assert (try consume_rate_at_most(mut a, scope, identity, policy, 0)) == .Err(Error.InvalidPolicy)
+        assert (try consume_rate_at_most(mut a, scope, "", policy, 1)) == .Err(Error.InvalidIdentity)
+        let invalid = RatePolicy { tokens: 0, period_ms: 60_000, burst: 10 }
+        assert (try consume_rate_at_most(mut a, scope, identity, invalid, 1)) == .Err(Error.InvalidPolicy)
+    }
+}
+
+@tag("integration")
+test "partial and exact generated sequences agree with whole token reference before refill" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let root = std.Uuid.text(std.Uuid.v4()?)
+        let policy = RatePolicy { tokens: 1, period_ms: 60_000, burst: 8 }
+        for case_id in 0..16 {
+            let scope = "$root-$case_id"
+            let rem = 8u64
+            let started = std.sys.Clock.now()
+            for step in 0..12 {
+                let weight = (case_id * 3 + step * 5 + case_id * step) % 12 + 1
+                if step % 3 == 0 {
+                    let request = std.num.min(weight, 8)
+                    let grant = if request <= rem { request } else { 0 }
+                    let exact = consume_rate(mut c, scope, "generated", policy, request)?
+                    rem -= grant
+                    assert exact.allowed == (grant > 0) && exact.remaining == rem
+                } else {
+                    let grant = std.num.min(weight, rem)
+                    let partial = consume_rate_at_most(mut c, scope, "generated", policy, weight)?
+                    rem -= grant
+                    assert partial.granted == grant && partial.remaining == rem && (partial.retry_after_ms == 0) == (grant > 0)
+                }
+            }
+            assert std.sys.Clock.now() - started < 60_000_000_000
+        }
+    }
+}
+
+@tag("integration")
+test "partial rate refills whole tokens on real server time and rejects corrupt debt" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = RatePolicy { tokens: 2, period_ms: 2000, burst: 3 }
+        let key = "blood-rl:v2:rate:${scope.len()}:$scope:2:2000:3:actor"
+        assert consume_rate_at_most(mut c, scope, "actor", policy, 3)?.granted == 3
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while c.pttl(key)? > 2000 && std.sys.Clock.now() < deadline {}
+        let refilled = consume_rate_at_most(mut c, scope, "actor", policy, 3)?
+        assert refilled.granted >= 1 && refilled.granted <= 3
+        c.set(key, "2000:1")?
+        assert (try consume_rate_at_most(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        c.set_ex(key, "2000:9007199254740990", 1)?
+        assert (try consume_rate_at_most(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        let _ = c.del(key)?
+    }
+}

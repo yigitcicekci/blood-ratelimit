@@ -7,6 +7,8 @@
 - Add real exact-window weighted model, contention, expiry, ACL, script-cache and lost-response tests to shared native verification; external consumer smoke checks the new public type and slot helper.
 - Add optional standalone v6 guarded fixed windows: trusted saturating penalties, independently expiring, non-shortening blocks, read-only inspection and exact scoped reset of both components. Existing v1–v5 APIs and storage are unchanged; switching to guarded selects a new key, not an implicit migration.
 - Guarded native fixtures verify real concurrent administrator writes, independent deadline/TTL semantics, nonmutating denial and peek, and warm/cold committed penalty response loss plus no-replay OOM. Operators require service-side authorization; Redis mutation ACLs alone cannot distinguish operation modes on the same key.
+- Add optional atomic continuous `consume_rate_at_most` with whole-token `PartialQuotaDecision`; a positive request clamps to burst, zero grant never mutates debt or TTL, retry on zero describes one token. No partial combined admission, new key, migration or automatic write replay; existing strict v2 operations retain their semantics.
+- Reuse the independently built v0.7 probe in native/extended upgrade jobs to verify old/new/old shared v2 state, exact contending partial grants and committed-response loss with no replay on real Redis/Valkey.
 - Add opt-in extended compatibility and reproducible capacity/reference/endurance verification workflows. Advertise only evidence from actual exact-revision runs; Blood 0.0.30 and this candidate remain experimental.
 
 ## 0.8.0 (experimental; development milestone)

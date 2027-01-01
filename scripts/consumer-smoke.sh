@@ -33,6 +33,8 @@ test "import remote core policy and public decision" {
     let budget = blood_ratelimit.Budget { scope: "api", identity: "opaque", policy: .Fixed(fixed), weight: 1 }
     assert budget.weight == 1
     let sliding = blood_ratelimit.SlidingPolicy { limit: 10, window_ms: 1000 }
+    let partial = blood_ratelimit.PartialQuotaDecision { granted: 3, remaining: 0, reset_ms: 3000, retry_after_ms: 0 }
+    assert partial.granted == 3 && partial.retry_after_ms == 0
     let exact = blood_ratelimit.ExactSlidingPolicy { limit: 50, window_ms: 60_000 }
     assert blood_ratelimit.cluster_slot_exact_sliding("{tenant}:api", "opaque", exact)? == 14419
     let guarded = blood_ratelimit.GuardedState { remaining: 9, window_reset_ms: 1000, blocked_ms: 500 }
