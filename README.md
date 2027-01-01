@@ -145,7 +145,7 @@ python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$
 
 Use the corresponding `valkey-server` and `valkey-cli` paths for Valkey. The harness owns fresh loopback servers, verifies their process IDs, uses ephemeral test certificates, tests native HTTP sockets and stops the disposable server to exercise 503. Do not run the integration suite against live services.
 
-GitHub CI uses pinned compiler/archive checksums and separate real Redis and Valkey jobs. See the [API contract](docs/API_CONTRACT.md), [operation and upgrade guidance](docs/OPERATIONS.md), [roadmap](docs/ROADMAP.md), and [verification](docs/VERIFICATION.md). Read [CONTRIBUTING](CONTRIBUTING.md) before submitting changes and report security vulnerabilities privately according to [SECURITY](SECURITY.md).
+GitHub CI uses pinned compiler/archive checksums and separate real Redis and Valkey jobs. See the [API contract](docs/API_CONTRACT.md), [operation and upgrade guidance](docs/OPERATIONS.md), [roadmap](docs/ROADMAP.md), [verification](docs/VERIFICATION.md), [extended native compatibility](docs/EXTENDED_VERIFICATION.md), and [benchmark/endurance verification](docs/BENCHMARK_VERIFICATION.md). Read [CONTRIBUTING](CONTRIBUTING.md) before submitting changes and report security vulnerabilities privately according to [SECURITY](SECURITY.md).
 
 ## License
 

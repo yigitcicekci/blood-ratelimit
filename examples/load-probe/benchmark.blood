@@ -1,0 +1,76 @@
+namespace load_probe.benchmark
+
+@derive(std.Json)
+priv struct CapacityReport { attempts: u64, allowed: u64, elapsed_ns: u64, samples_ns: Vec<u64> }
+
+// Fixture-only workload: fixed-window policies share a stable set of keys.
+// A full-limit weight on the final budget is a denial after the fixture seeds
+// one token per key, so the other budgets must remain unchanged.
+priv fn request_budgets(prefix: str, identity: str, count: u64, reject: bool) -> Vec<blood_ratelimit.Budget> {
+    let batch: Vec<blood_ratelimit.Budget> = []
+    for i in 0..count {
+        let weight = if reject && i + 1 == count { 1_000_000_000u64 } else { 1u64 }
+        batch.push(blood_ratelimit.Budget {
+            scope: "$prefix-$i", identity: identity.clone(),
+            policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 1_000_000_000, window_ms: 86_400_000 }),
+            weight,
+        })
+    }
+    batch
+}
+
+pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, tls.Disabled } {
+        let args = std.os.args()
+        if args.len() != 10 { return 2 }
+        let local = "redis://127.0.0.1:"
+        let url = args[0]
+        if !url.starts_with(local) || !url.ends_with("/0") || url.len() <= local.len() + 2 { return 2 }
+        let port = std.num.parse_u64(url[local.len()..url.len() - 2])?
+        if port == 0 || port > 65535 || url != "$local$port/0" { return 2 }
+        let prefix = args[1]
+        if prefix != "bench" && prefix != "cold" { return 2 }
+        let mode = args[2]
+        if mode != "accepted" && mode != "denied" && mode != "mixed" { return 2 }
+        let identities = std.num.parse_u64(args[3])?
+        let count = std.num.parse_u64(args[4])?
+        let offset = std.num.parse_u64(args[5])?
+        let seconds = std.num.parse_u64(args[6])?
+        let max_attempts = std.num.parse_u64(args[7])?
+        let sample_every = std.num.parse_u64(args[8])?
+        if identities == 0 || identities > 100_000 || offset >= identities ||
+            count == 0 || count > 16 || seconds == 0 || seconds > 3600 ||
+            max_attempts == 0 || max_attempts >= 1_000_000_000 || sample_every == 0 ||
+            (max_attempts - 1) / sample_every + 1 > 32768 { return 2 }
+        let pid = std.num.parse_u64(args[9])?
+        if pid == 0 { return 2 }
+        let client = redis.Client.connect_url(url)?
+        defer client.close()
+        let text = client.cmd_strs(["INFO", "server"])?.into_str()?
+        let matched = false
+        for line in text.lines() {
+            if line.trim() == "process_id:$pid" { matched = true }
+        }
+        if !matched { return 2 }
+        let attempts = 0u64
+        let allowed = 0u64
+        let samples: Vec<u64> = []
+        let start = std.sys.Clock.now()
+        let duration = seconds * 1_000_000_000
+        while attempts < max_attempts && std.sys.Clock.now() - start < duration {
+            let ordinal = if mode == "mixed" { attempts / 2 } else { attempts }
+            let identity = "id-${(offset + ordinal) % identities}"
+            let rejected = mode == "denied" || (mode == "mixed" && attempts % 2 == 1)
+            let batch = request_budgets(prefix, identity, count, rejected)
+            let t0 = std.sys.Clock.now()
+            let result = blood_ratelimit.consume_all(mut client, batch)?
+            if attempts % sample_every == 0 { samples.push(std.sys.Clock.now() - t0) }
+            if result.allowed == rejected { return 3 }
+            if result.allowed { allowed += 1 }
+            attempts += 1
+        }
+        let report = CapacityReport { attempts, allowed, elapsed_ns: std.sys.Clock.now() - start, samples_ns: samples }
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        0
+    }
+}

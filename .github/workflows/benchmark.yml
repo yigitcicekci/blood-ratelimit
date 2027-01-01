@@ -1,0 +1,229 @@
+name: Native capacity verification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/benchmark.yml'
+      - 'docs/BENCHMARK_VERIFICATION.md'
+      - 'examples/load-probe/benchmark.blood'
+      - 'scripts/benchmark-capacity.py'
+      - 'benchmarks/**'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      profile:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capacity-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capacity:
+    name: ${{ matrix.backend }} / ${{ inputs.profile || 'short' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.profile == 'one-hour' && 90 || 30 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [redis, valkey]
+    env:
+      BLOOD_NO_VERDICT_CACHE: '1'
+      BLOOD_CPU: generic
+      BACKEND: ${{ matrix.backend }}
+      PROFILE: ${{ inputs.profile || 'short' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact revision and record host
+        shell: bash
+        env:
+          SOURCE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          case "$PROFILE" in short|one-hour) ;; *) exit 2 ;; esac
+          test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          git rev-parse HEAD
+          uname -a
+          lscpu
+          free -m
+          python3 --version
+      - name: Install verified Blood toolchain
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          test -s "$RUNNER_TEMP/blood/std-store/sysroot.k2"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" --version
+          compiler="$(command -v clang-18)"
+          "$compiler" --version
+          echo "BLOOD_CC=$compiler" >> "$GITHUB_ENV"
+      - name: Build exact owned datastore
+        shell: bash
+        run: |
+          case "$BACKEND" in
+            redis)
+              url=https://download.redis.io/releases/redis-7.4.12.tar.gz
+              checksum=56588ee1648539556f2b6cf4e873e3734afbbe40fa952fec2fcd6b6d7dae2924
+              expected_version=7.4.12
+              ;;
+            valkey)
+              url=https://github.com/valkey-io/valkey/archive/refs/tags/8.1.13.tar.gz
+              checksum=a7209703940c745f2b687c41d6f0b902e07037da2ba32093e9c5f29fa1fb9ccc
+              expected_version=8.1.13
+              ;;
+            *) echo "Unrecognized backend" >&2; exit 1 ;;
+          esac
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 "$url" -o "$RUNNER_TEMP/backend.tar.gz"
+          echo "$checksum  $RUNNER_TEMP/backend.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/backend"
+          tar -xzf "$RUNNER_TEMP/backend.tar.gz" -C "$RUNNER_TEMP/backend" --strip-components=1
+          cc --version
+          if ! make -C "$RUNNER_TEMP/backend/src" -j2 MALLOC=libc OPT=-O2 BUILD_TLS=yes "$BACKEND-server" > "$RUNNER_TEMP/datastore-build.log" 2>&1; then
+            grep -nE 'Error |error:|fatal error:|Killed|No rule to make|undefined reference' "$RUNNER_TEMP/datastore-build.log" | head -n 80 || true
+            tail -100 "$RUNNER_TEMP/datastore-build.log"
+            exit 1
+          fi
+          server="$RUNNER_TEMP/backend/src/$BACKEND-server"
+          "$server" --version
+          "$server" --version | grep -F "v=$expected_version "
+          echo "REDIS_SERVER=$server" >> "$GITHUB_ENV"
+      - name: Frozen source and native benchmark probe
+        shell: bash
+        run: |
+          blood pkg fetch
+          bash scripts/check-release.sh
+          blood check --frozen
+          blood lint --frozen
+          git diff --exit-code -- package.lock
+          mkdir -p build
+          blood build load_probe.benchmark.main --release -o build/benchmark-probe --frozen
+      - name: Short capacity and resource checks
+        if: inputs.profile != 'one-hour'
+        shell: bash
+        run: |
+          for spec in '1 1 accepted 64' '100 4 denied 64' '10000 16 mixed 256' '100000 1 mixed 256' '100000 16 mixed 512'; do
+            read -r identities budgets workload memory <<< "$spec"
+            require_all=()
+            if (( identities <= 100 )); then require_all=(--require-all-identities); fi
+            report="$RUNNER_TEMP/${identities}-${budgets}-${workload}.json"
+            python3 scripts/benchmark-capacity.py --backend "$REDIS_SERVER" --binary build/benchmark-probe \
+              --identities "$identities" --budgets "$budgets" --workload "$workload" --seconds 2 --workers 4 \
+              --cold-trials 3 --max-memory-mib "$memory" "${require_all[@]}" | tee "$report"
+            python3 - "$report" "$identities" "$budgets" "$workload" <<'PY'
+          import json, pathlib, sys
+          r = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          identities, budgets = map(int, sys.argv[2:4])
+          assert r["engine"] == "blood" and r["workload"] == sys.argv[4]
+          assert r["identities"] == identities and r["budgets"] == budgets
+          assert r["workers"] == 4
+          assert r["verified_counters_and_expiry_deadlines"] == identities * budgets
+          assert r["warm_existing_keys"]["requested_seconds_per_worker"] == 2
+          assert r["warm_existing_keys"]["all_workers_completed_duration"], "Short run terminated by attempt cap"
+          if identities <= 100:
+              assert r["identities_touched_by_workers"] == identities
+          PY
+            {
+              echo "### $BACKEND: $identities identities / $budgets budgets / $workload"
+              echo '```json'
+              cat "$report"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Matched accepted-only Node reference smoke
+        if: inputs.profile != 'one-hour'
+        shell: bash
+        run: |
+          node --version
+          npm --version
+          node -e 'if (Number(process.versions.node.split(".")[0]) < 20) process.exit(1)'
+          (
+            cd benchmarks/node-reference
+            npm ci --ignore-scripts --no-audit --no-fund
+            npm ls --depth=0
+          )
+          git diff --exit-code -- benchmarks/node-reference/package.json benchmarks/node-reference/package-lock.json
+          native="$RUNNER_TEMP/matched-blood.json"
+          reference="$RUNNER_TEMP/matched-node.json"
+          # Fresh fixture for each engine, the same verified server binary,
+          # workload, seed/oracle, timing scope and runner. Run sequentially.
+          python3 scripts/benchmark-capacity.py --backend "$REDIS_SERVER" --binary build/benchmark-probe \
+            --identities 100 --budgets 1 --workload accepted --seconds 3 --workers 4 --cold-trials 3 \
+            --max-memory-mib 256 --require-all-identities | tee "$native"
+          python3 scripts/benchmark-capacity.py --backend "$REDIS_SERVER" --engine node-reference \
+            --binary benchmarks/node-reference/probe.cjs --identities 100 --budgets 1 --workload accepted \
+            --seconds 3 --workers 4 --cold-trials 3 --max-memory-mib 256 --require-all-identities | tee "$reference"
+          python3 - "$native" "$reference" "$(node --version)" "$BACKEND" <<'PY'
+          import json, pathlib, sys
+          expected_backend = {"redis": "7.4.12", "valkey": "8.1.13"}[sys.argv[4]]
+          for engine, path in zip(("blood", "node-reference"), sys.argv[1:3]):
+              r = json.loads(pathlib.Path(path).read_text())
+              assert r["engine"] == engine and r["workload"] == "accepted"
+              assert r["identities"] == 100 and r["budgets"] == 1 and r["workers"] == 4
+              assert r["max_memory_mib"] == 256
+              assert r["environment"]["backend_version"] == expected_backend
+              assert r["verified_counters_and_expiry_deadlines"] == 100
+              assert r["identities_touched_by_workers"] == 100
+              warm = r["warm_existing_keys"]
+              assert warm["requested_seconds_per_worker"] == 3
+              assert warm["all_workers_completed_duration"] and min(warm["actual_worker_elapsed_s"]) >= 3
+              assert warm["workers_reaching_attempt_cap"] == 0
+              assert warm["attempts"] == warm["admitted"] > 0 and warm["denied"] == warm["evictions"] == 0
+              assert warm["datastore_key_count"] == 100
+              first_eval = 4 if engine == "node-reference" else 0
+              assert warm["script_commands"] == {"eval": first_eval, "evalsha": warm["attempts"] - first_eval,
+                                                   "eval_ro": 0, "evalsha_ro": 0}
+              if engine == "node-reference":
+                  assert r["environment"]["node_version"] == sys.argv[3]
+                  assert r["environment"]["reference_packages"] == {"ioredis": "6.2.0", "rate-limiter-flexible": "11.10.0"}
+          PY
+          {
+            echo "### $BACKEND: matched accepted-only smoke (not a performance ranking)"
+            echo 'Blood'
+            echo '```json'
+            cat "$native"
+            echo '```'
+            echo 'Node reference'
+            echo '```json'
+            cat "$reference"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: One-hour mixed capacity run
+        if: inputs.profile == 'one-hour'
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/one-hour.json"
+          python3 scripts/benchmark-capacity.py --backend "$REDIS_SERVER" --binary build/benchmark-probe \
+            --identities 10000 --budgets 16 --workload mixed --seconds 3600 --workers 4 --cold-trials 3 \
+            --max-attempts-per-worker 50000000 --require-all-identities | tee "$report"
+          python3 - "$report" <<'PY'
+          import json, pathlib, sys
+          r = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert r["engine"] == "blood" and r["workload"] == "mixed"
+          assert r["identities"] == 10000 and r["budgets"] == 16 and r["workers"] == 4
+          assert r["verified_counters_and_expiry_deadlines"] == 160000
+          assert r["identities_touched_by_workers"] == 10000
+          warm = r["warm_existing_keys"]
+          assert warm["requested_seconds_per_worker"] == 3600
+          assert warm["all_workers_completed_duration"], "Attempt cap reached before the full hour"
+          assert warm["workers_reaching_attempt_cap"] == 0
+          assert warm["admitted"] > 0 and warm["denied"] > 0
+          assert len(warm["actual_worker_elapsed_s"]) == 4
+          assert min(warm["actual_worker_elapsed_s"]) >= 3600
+          PY
+          {
+            echo "### $BACKEND: one-hour mixed capacity"
+            echo '```json'
+            cat "$report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
