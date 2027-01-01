@@ -4,7 +4,13 @@ This is a **synthetic, Linux, loopback-only fixed-window capacity lab**, not a
 production benchmark or an SLA. It uses the project's native Blood 0.0.30
 library with disposable Redis/Valkey processes, and Python's standard library
 for the fixture/oracle (no benchmark or production package dependencies for
-the native Blood lab; the optional Node reference has isolated pinned dev packages).
+the native Blood lab; optional Node, Go and Rust references have isolated pinned dev packages).
+
+Run the intentionally unauthenticated loopback fixtures only on a trusted,
+isolated runner/host. The loopback and expected-PID checks prevent accidental
+endpoint reuse; they are not authentication and do not protect against a
+malicious local peer or forged INFO response. Never target a production or
+untrusted datastore with these probes.
 Record the Git commit, toolchain/checksum, executable versions, host resources,
 and each run's JSON alongside results. A different host or datastore build is not
 a controlled comparison.
@@ -202,11 +208,37 @@ accepted single-budget GCRA path with pinned `redis_rate/v10@v10.0.1`,
 `go-redis/v9@v9.0.2` and official checksum-verified Go 1.27.5. It uses its
 own independent time/debt/TAT and expiry oracle, not the fixed-window counter
 oracle above. Run the native Blood and Go probes sequentially on the same
-host and separately owned datastore instances; short benchmark CI performs
-this paired smoke with 100 identities, four workers and three seconds per
+host and separately owned datastore instances; short benchmark CI includes
+these with both Rust GCRA references, 100 identities, four workers and three seconds per
 worker, while the one-hour profile remains Blood-only. The compiler/module
 versions, executable hashes, actual duration, all 100 states and expiry
 deadlines, and zero denials/evictions are verified. Consult the
 [Go fixture instructions](go-reference/README.md) for exact commands,
 millisecond tolerance, different storage/key representations and limitations.
 No speed ranking, denial-path or fault-handling equivalence follows.
+
+
+### Optional matched Rust accepted-path GCRA references
+
+The isolated [Rust reference lab](rust-reference/README.md) uses official
+checksum-verified Rust 1.101.0, `redis-rate@0.1.1`, and `redis@0.29.5`
+locked by Cargo. The first mode exercises the unmodified published Rust
+limiter, including its per-call connection creation. The second uses an
+independent fixture-only GCRA script and one persistent synchronous
+connection per worker, as Blood/Go do. Both use the same 100-identity,
+single-budget accepted GCRA policy, real server TIME and independent
+per-identity TAT/expiry oracle as the Go comparison. Rust seed uses
+`EVALSHA` / `SCRIPT LOAD` fallback; the warmed path is exactly one
+`EVALSHA` per attempt, no reload. The actual server connection counter is
+verified as attempts plus four for the library or four for the persistent
+reference. No Rust code or crates are part of Blood runtime or endurance.
+
+Use the exact reproduction commands and version pins in the
+[Rust fixture instructions](rust-reference/README.md). Run all four GCRA
+probes sequentially and repeat with alternating order on fresh owned
+datastores. A shared host produced variable measured throughput across
+repetitions; see the [actual local development ranges and CI contract](../docs/BENCHMARK_VERIFICATION.md#local-development-evidence-not-final-revision-ci).
+Neither the different Rust connection lifecycle nor a deliberately minimal
+fixture-only script justifies a language performance ranking. No comparison
+against the Node fixed-window workload, multi-budget, denial, topology,
+security or recovery guarantees is implied.
