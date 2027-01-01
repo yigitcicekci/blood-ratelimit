@@ -6,6 +6,8 @@ pinned, reviewed v0.7 revision (the CI job verifies its source SHA).
 import argparse
 import concurrent.futures
 import json
+import os
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -36,21 +38,35 @@ def main():
         port_reservation.bind(("127.0.0.1", 0))
         port = port_reservation.getsockname()[1]
         port_reservation.close()
+        # Fresh fixture-only credential prevents accidental use of an unrelated
+        # loopback server on a reused port. Never log the URL/password.
+        password = secrets.token_hex(16)
         server = subprocess.Popen(
             [args.backend, "--bind", "127.0.0.1", "--protected-mode", "yes",
              "--port", str(port), "--save", "", "--appendonly", "no", "--dir", tmp,
-             "--maxmemory-policy", "noeviction"],
+             "--maxmemory-policy", "noeviction", "--requirepass", password],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         cli = [args.cli, "-h", "127.0.0.1", "-p", str(port), "--raw"]
-        url = f"redis://127.0.0.1:{port}/0"
+        url = f"redis://default:{password}@127.0.0.1:{port}/0"
+        cli_env = {**os.environ, "REDISCLI_AUTH": password}
 
         def redis(*command):
-            return subprocess.check_output(cli + list(command), text=True, timeout=5).strip()
+            return subprocess.check_output(cli + list(command), text=True, timeout=5,
+                                           env=cli_env).strip()
 
         def info(section):
             return dict(line.split(":", 1) for line in redis("INFO", section).splitlines()
                         if ":" in line and not line.startswith("#"))
+
+        def require_owned():
+            require(server.poll() is None and
+                    info("server").get("process_id") == str(server.pid),
+                    "Refusing fixture-wide mutation: owned datastore PID mismatch")
+
+        def oom_count():
+            raw = info("errorstats").get("errorstat_OOM", "count=0")
+            return int(dict(field.split("=", 1) for field in raw.split(","))["count"])
 
         def script_attempts():
             stats = info("commandstats")
@@ -62,8 +78,14 @@ def main():
             return count
 
         def probe(binary, scope, mode):
-            result = subprocess.run([str(binary), url, scope, mode], text=True,
-                                    capture_output=True, timeout=15, check=True)
+            # Do not surface the fixture credential in CalledProcessError or
+            # TimeoutExpired's argv if a native probe fails.
+            try:
+                result = subprocess.run([str(binary), url, scope, mode], text=True,
+                                        capture_output=True, timeout=15)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"Native probe timed out: {mode}") from None
+            require(result.returncode == 0, f"Native probe failed: {mode}, exit={result.returncode}")
             report = json.loads(result.stdout)
             count = report["allowed"]
             require(type(count) is int and 0 <= count <= 5, f"Invalid probe result: {mode}")
@@ -253,13 +275,19 @@ def main():
             require(probe(old, scope, "fixed") == 5, "OOM fixture old seed failed")
             ttl = fixed_state(scope, 5)
             require(probe(candidate, "oom-warm", "fixed") == 5, "OOM fixture candidate warmup failed")
+            require_owned()
             require(redis("CONFIG", "SET", "maxmemory", "1") == "OK", "OOM configuration failed")
             try:
                 before = script_attempts()
-                failed = subprocess.run([str(candidate), url, "oom-new", "fixed"],
-                                        text=True, capture_output=True, timeout=15)
+                oom_before = oom_count()
+                try:
+                    failed = subprocess.run([str(candidate), url, "oom-new", "fixed"],
+                                            text=True, capture_output=True, timeout=15)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("OOM probe timed out") from None
                 after = script_attempts()
                 require(failed.returncode > 0, "OOM returned a successful admission")
+                require(oom_count() == oom_before + 1, "Native failure was not a real Redis OOM")
                 require(after["evalsha"] - before["evalsha"] == 1 and
                         all(after[c] == before[c] for c in ("eval", "eval_ro", "evalsha_ro")),
                         "OOM did not attempt exactly one warmed script without replay")
@@ -267,13 +295,19 @@ def main():
                 fixed_state(scope, 5, ttl)
                 require(info("stats")["evicted_keys"] == "0", "Noeviction fixture lost keys")
             finally:
+                require_owned()
                 require(redis("CONFIG", "SET", "maxmemory", "0") == "OK", "OOM recovery failed")
             require(probe(candidate, "oom-new", "fixed") == 5, "Fresh request failed after memory recovery")
             fixed_state("oom-new", 5)
             print("Noeviction OOM: one failed warmed script, no replay or eviction; next independent request succeeds")
         finally:
-            server.terminate()
-            server.wait(timeout=10)
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
 
 
 if __name__ == "__main__":
