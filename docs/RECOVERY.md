@@ -28,7 +28,8 @@ bounded timeouts, and verifies the process ID before running its operations.
    Redis process is killed and restarted from its real persisted files.
    The older stopped-process AOF files are copied into a temporary snapshot.
    The test checks exact values, unchanged policy persistence/revision and
-   nonextended live TTLs. AOF durability under a controlled process death on
+   exact absolute expiry deadlines (PEXPIRETIME), not merely nonextended
+   remaining TTLs. AOF durability under a controlled process death on
    the test filesystem is not power-loss or host-failure durability.
 2. A previously connected native Client object remains open across the
    process restart. Its next call returns Unavailable and marks the Client
@@ -70,7 +71,10 @@ bounded timeouts, and verifies the process ID before running its operations.
    The client closes and the same object cannot dispatch a second charge;
    stored count shows the ambiguous write actually happened. A newly
    established trusted connection for a different request shares that
-   count. The fixture also connects to the trusted loopback DNS name
+   count and the exact original expiry deadline. The relay holds the socket
+   open until the native caller finishes and all bounded relay handlers are
+   joined before verifying observed commands. The fixture also connects to
+   the trusted loopback DNS name
    `localhost`. This does not test arbitrary external DNS.
 
 Use the exact Redis and Valkey releases and Blood revision in CI for evidence;

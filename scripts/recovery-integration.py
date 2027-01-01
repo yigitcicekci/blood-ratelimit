@@ -102,7 +102,9 @@ class OwnedDatastore:
 
 class ReplicationRelay(socketserver.ThreadingTCPServer):
     """Own only a loopback replication path; forward bytes or cut all streams."""
-    daemon_threads = True
+    # All active sockets are cut by isolate(); handlers have bounded connect,
+    # select and I/O waits and are joined on context exit.
+    daemon_threads = False
 
     def __init__(self, upstream_port):
         self.upstream_port = upstream_port
@@ -196,14 +198,21 @@ def native(args, url, mode, expected, pid, timeout=15):
             f"Native {mode} failed (exit={r.returncode})")
 
 
-def check_preserved(server, values, previous_ttls):
-    for key, value in values.items():
-        require(server.cli("GET", key) == value, "Restart/copy changed known quota bytes")
+def check_expiries(server, expected):
+    for key, deadline in expected.items():
+        require(int(server.cli("PEXPIRETIME", key)) == deadline,
+                "Quota deadline changed rather than preserving the exact absolute expiry")
         ttl = int(server.cli("PTTL", key))
-        if previous_ttls[key] == -1:
+        if deadline == -1:
             require(ttl == -1, "Persistent dynamic policy acquired expiry")
         else:
-            require(0 < ttl <= previous_ttls[key], "Restart extended or lost live TTL")
+            require(deadline > 0 and ttl > 0, "Live fixture counter expired unexpectedly")
+
+
+def check_preserved(server, values, previous_expiries):
+    for key, value in values.items():
+        require(server.cli("GET", key) == value, "Restart/copy changed known quota bytes")
+    check_expiries(server, previous_expiries)
 
 
 def main():
@@ -237,18 +246,19 @@ def main():
                                        stderr=subprocess.DEVNULL)
             read_line(process, "seeded")
             original_values = {key: primary.cli("GET", key) for key in before_keys}
-            original_ttls = {key: int(primary.cli("PTTL", key)) for key in before_keys}
+            original_expiries = {key: int(primary.cli("PEXPIRETIME", key)) for key in before_keys}
             require(original_values[fixed_key("recovery")] == "3" and
                     original_values[dynamic_key("recovery")] == "3" and
                     original_values[policy_key("recovery")] == "2:8:3600000" and
-                    original_ttls[policy_key("recovery")] == -1,
+                    original_expiries[policy_key("recovery")] == -1,
                     "Native seed did not persist expected fixed/dynamic state")
             rate_debt, rate_stamp = map(int, original_values[RATE_KEY].split(":"))
             slide_stamp, previous, current = map(int, original_values[SLIDING_KEY].split(":"))
             require(rate_debt == 7_200_000 and rate_stamp > 0 and slide_stamp > 0 and
                     previous + current == 2, "Native seed rate/sliding state mismatch")
-            require(all(ttl > 0 for key, ttl in original_ttls.items() if key != policy_key("recovery")),
-                    "Counter seed lacked bounded TTL")
+            require(all(deadline > 0 for key, deadline in original_expiries.items()
+                        if key != policy_key("recovery")), "Counter seed lacked an absolute expiry")
+            check_expiries(primary, original_expiries)
             persistence = primary.info("persistence")
             require(persistence.get("aof_enabled") == "1" and persistence.get("aof_last_write_status") == "ok" and
                     int(persistence.get("aof_current_size", "0")) > 0 and
@@ -267,13 +277,13 @@ def main():
                     "Stopped fixture did not contain AOF data")
             primary.start()
             require(primary.process.pid != previous_pid, "Restart did not create a new process")
-            check_preserved(primary, original_values, original_ttls)
+            check_preserved(primary, original_values, original_expiries)
             require(primary.info("memory")["number_of_cached_scripts"] == "0", "Restart did not clear script cache")
             counts = primary.script_counts()
             gate(process)
             read_line(process, "stale-unavailable")
             require(primary.script_counts() == counts, "Closed stale client reached the restarted server")
-            check_preserved(primary, original_values, original_ttls)
+            check_preserved(primary, original_values, original_expiries)
             gate(process)
             read_line(process, "fresh-independent")
             require(process.wait(timeout=10) == 0, "Native restarted client failed")
@@ -292,6 +302,7 @@ def main():
             require(primary.cli("GET", RATE_KEY) == original_values[RATE_KEY] and
                     primary.cli("GET", SLIDING_KEY) == original_values[SLIDING_KEY],
                     "Fresh rate/sliding inspection mutated persisted bytes")
+            check_expiries(primary, original_expiries)
             require(primary.cli("GET", fixed_key("late-only")) == "1" and
                     primary.cli("GET", dynamic_key("late-only")) == "1",
                     "Late data not committed before known rollback")
@@ -304,16 +315,18 @@ def main():
             shutil.rmtree(primary.path)
             shutil.copytree(snapshot, primary.path)
             primary.start()
-            check_preserved(primary, original_values, original_ttls)
+            check_preserved(primary, original_values, original_expiries)
             require(primary.cli("EXISTS", fixed_key("late-only"), policy_key("late-only"),
                                 dynamic_key("late-only")) == "0", "Old AOF copy did not omit post-backup keys")
             native(args, primary.url("localhost"), "rollback", "known-rollback-limits", primary.process.pid)
             require(primary.cli("GET", fixed_key("late-only")) == "2" and
                     primary.cli("EXISTS", policy_key("late-only"), dynamic_key("late-only")) == "0",
                     "Missing static quota or missing dynamic policy behaved unexpectedly")
-            require(primary.cli("GET", fixed_key("recovery")) == "3" and
-                    primary.cli("GET", policy_key("recovery")) == "2:8:3600000",
-                    "Valid old state was not a demonstrated rollback limitation")
+            check_preserved(primary, original_values, original_expiries)
+            late_key = fixed_key("late-only")
+            late_expiry = {late_key: int(primary.cli("PEXPIRETIME", late_key))}
+            require(late_expiry[late_key] > 0, "Fresh post-rollback counter lacks absolute expiry")
+            check_expiries(primary, late_expiry)
             print("Known-old AOF restore: count/revision rollback undetectable; missing static budget restarted; missing dynamic policy failed closed", flush=True)
 
             # A real owned replica receives existing state over a simple
@@ -334,6 +347,7 @@ def main():
                         time.sleep(0.1)
                     else:
                         raise RuntimeError("Read-only replica did not receive fixture state")
+                    check_expiries(replica, late_expiry)
                     before_primary = primary.script_counts()
                     before_replica = replica.script_counts()
                     native(args, replica.url(), "replica", "replica-write-unavailable", replica.process.pid)
@@ -344,6 +358,8 @@ def main():
                             after_replica["evalsha"] - before_replica["evalsha"] == 1 and
                             0 <= after_replica["eval"] - before_replica["eval"] <= 1,
                             "Replica write routed/replayed or modified quota")
+                    check_expiries(primary, late_expiry)
+                    check_expiries(replica, late_expiry)
                     print("Read-only replica: ROLE rejected, native mutation Unavailable, no routing or quota write", flush=True)
 
                     # Disconnect the real replication stream and refuse
@@ -364,6 +380,8 @@ def main():
                     require(primary.cli("GET", fixed_key("late-only")) == "5" and
                             replica.cli("GET", fixed_key("late-only")) == "2",
                             "Native old-primary debit was not isolated from the replica")
+                    check_expiries(primary, late_expiry)
+                    check_expiries(replica, late_expiry)
 
                     # Demonstration only: the isolated old primary stops.
                     # Manually promote the owned stale replica, then let the
@@ -396,6 +414,8 @@ def main():
                     require(primary.cli("GET", fixed_key("late-only")) == "5" and
                             replica.cli("GET", fixed_key("late-only")) == "2",
                             "Role-only observations mutated quota or stale state was hidden")
+                    check_expiries(primary, late_expiry)
+                    check_expiries(replica, late_expiry)
                     print("Controlled replication cut + manual promotion + old-primary restart: old primary count=5, promoted count=2; both native ROLE observations master; no fencing or admission on stale promoted node", flush=True)
                     replica.stop()
                 finally:
@@ -410,7 +430,11 @@ def main():
             primary.owned()
             records = []
             dropped = threading.Event()
+            client_done = threading.Event()
+            lock = threading.Lock()
             bad = []
+            committed_expiry = {}
+            timeout_key = fixed_key("timeout")
 
             class Relay(socketserver.BaseRequestHandler):
                 def handle(self):
@@ -421,22 +445,36 @@ def main():
                                 while True:
                                     request, values = FRAME(caller)
                                     command = values[0].upper()
-                                    records.append(command)
+                                    with lock:
+                                        records.append(command)
                                     upstream.sendall(request)
                                     reply, result = FRAME(backend)
                                     if command == b"EVALSHA" and not dropped.is_set():
-                                        if not isinstance(result, list) or result[0] != b"1":
-                                            bad.append("Unexpected native admission result")
-                                            return
+                                        # Check the exact real combined-script reply and the
+                                        # acknowledged persisted debit before withholding it.
+                                        require(result == [b"1", b"0", b"1", b"8", b"3600000", b"0"],
+                                                "Unexpected native admission result")
+                                        require(primary.cli("GET", timeout_key) == "2",
+                                                "Missing committed timeout debit")
+                                        committed_expiry[timeout_key] = int(primary.cli("PEXPIRETIME", timeout_key))
+                                        require(committed_expiry[timeout_key] > 0, "Committed timeout debit lacked expiry")
+                                        check_expiries(primary, committed_expiry)
                                         dropped.set()
-                                        time.sleep(0.8)  # Longer than the configured 250ms read budget.
+                                        # Keep the connection open until the actual native
+                                        # caller returns by its own read deadline or watchdog.
+                                        if not client_done.wait(timeout=10):
+                                            raise RuntimeError("Client did not finish after withheld response")
                                         continue
                                     self.request.sendall(reply)
                     except (EOFError, OSError):
                         pass
+                    except Exception as error:
+                        with lock:
+                            bad.append(type(error).__name__)
 
             class Proxy(socketserver.ThreadingTCPServer):
-                daemon_threads = True
+                # Context exit joins bounded handlers before checking requests.
+                daemon_threads = False
 
             with Proxy(("127.0.0.1", 0), Relay) as proxy:
                 thread = threading.Thread(target=proxy.serve_forever, daemon=True)
@@ -450,13 +488,16 @@ def main():
                     elapsed = time.monotonic() - start
                     require(0.20 <= elapsed <= 5, "Native read-timeout observation outside bounded fixture")
                 finally:
+                    client_done.set()
                     proxy.shutdown()
                     thread.join(timeout=5)
             require(dropped.is_set() and not bad and records.count(b"EVALSHA") == 1 and
-                    records.count(b"EVAL") == 0 and primary.cli("GET", fixed_key("timeout")) == "2",
-                    "Committed timed-out charge was lost or replayed")
+                    records.count(b"EVAL") == 0 and primary.cli("GET", timeout_key) == "2",
+                    f"Committed timed-out charge was lost or replayed: relay errors={bad}")
+            check_expiries(primary, committed_expiry)
             native(args, primary.url("localhost"), "next", "fresh-after-timeout", primary.process.pid)
-            require(primary.cli("GET", fixed_key("timeout")) == "5", "Fresh independent request did not share prior quota")
+            require(primary.cli("GET", timeout_key) == "5", "Fresh independent request did not share prior quota")
+            check_expiries(primary, committed_expiry)
             require(primary.info("stats")["evicted_keys"] == "0", "Fixture unexpectedly evicted state")
             print(f"Native actual-response read timeout at configured 250ms ({elapsed:.3f}s process wall); closed-client no replay, trusted localhost reconnect preserves charge", flush=True)
         finally:
