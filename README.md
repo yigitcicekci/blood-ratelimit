@@ -1,6 +1,6 @@
 # blood-ratelimit (experimental)
 
-Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.7.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
+Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.8.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
 
 ## Packages
 
@@ -9,17 +9,17 @@ Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis
 
 ## Install from Git
 
-Blood 0.0.30 uses Git repositories and version tags for third-party packages, rather than a central registry. Install from an immutable reviewed commit, or from the `v0.7.0` tag **once it is published**. See the [version-matched upstream package guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/packages.md).
+Blood 0.0.30 uses Git repositories and version tags for third-party packages, rather than a central registry. Install from an immutable reviewed commit, or from the `v0.8.0` tag **once it is published**. See the [version-matched upstream package guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/packages.md).
 
 ```sh
-# After v0.7.0 is tagged, preview package resolution and capability requirements.
-blood pkg add github:yigitcicekci/blood-ratelimit@v0.7.0 --name=blood_ratelimit --path=pkg/limiter --dry-run
-blood pkg add github:yigitcicekci/blood-ratelimit@v0.7.0 --name=blood_ratelimit_http --path=pkg/http_adapter --dry-run
+# After v0.8.0 is tagged, preview package resolution and capability requirements.
+blood pkg add github:yigitcicekci/blood-ratelimit@v0.8.0 --name=blood_ratelimit --path=pkg/limiter --dry-run
+blood pkg add github:yigitcicekci/blood-ratelimit@v0.8.0 --name=blood_ratelimit_http --path=pkg/http_adapter --dry-run
 ```
 
-Before the tag exists, replace `@v0.7.0` with `@<reviewed-40-character-commit-SHA>`. The core is sufficient for callers that do not use Blood's HTTP package. Grant only the required capabilities in your standalone `package.blood`, then run `blood pkg lock` and `blood check --frozen`. Commit the generated lockfile. The HTTP adapter and core must both resolve to the same immutable revision when using public core types.
+Before the tag exists, replace `@v0.8.0` with `@<reviewed-40-character-commit-SHA>`. The core is sufficient for callers that do not use Blood's HTTP package. Grant only the required capabilities in your standalone `package.blood`, then run `blood pkg lock` and `blood check --frozen`. Commit the generated lockfile. The HTTP adapter and core must both resolve to the same immutable revision when using public core types.
 
-For ready-to-use manifest examples and grant details, see [installation](docs/INSTALL.md). The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
+For ready-to-use manifest examples and grant details, see [installation](docs/INSTALL.md). For the supported/tested toolchain and publication gates, see [release and support policy](docs/RELEASE.md). The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
 
 ## API
 
@@ -145,7 +145,7 @@ python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$
 
 Use the corresponding `valkey-server` and `valkey-cli` paths for Valkey. The harness owns fresh loopback servers, verifies their process IDs, uses ephemeral test certificates, tests native HTTP sockets and stops the disposable server to exercise 503. Do not run the integration suite against live services.
 
-GitHub CI uses pinned compiler/archive checksums and separate real Redis and Valkey jobs. See the [roadmap](docs/ROADMAP.md) and [verification](docs/VERIFICATION.md).
+GitHub CI uses pinned compiler/archive checksums and separate real Redis and Valkey jobs. See the [API contract](docs/API_CONTRACT.md), [operation and upgrade guidance](docs/OPERATIONS.md), [roadmap](docs/ROADMAP.md), and [verification](docs/VERIFICATION.md). Read [CONTRIBUTING](CONTRIBUTING.md) before submitting changes and report security vulnerabilities privately according to [SECURITY](SECURITY.md).
 
 ## License
 

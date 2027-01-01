@@ -12,7 +12,10 @@ The project focuses on distributed budgets, not a new general-purpose Redis clie
 | 0.5.0 (implemented) | EVALSHA, read-only quota inspection, sliding window counter | Real NOSCRIPT and response loss tests, no replay, read-only enforcement, weighted bucket/boundary/model checks |
 | 0.6.0 (implemented) | Central dynamic fixed-window policies and exact administrator reset | Revision compare-and-set, stable counters, no wildcard deletion, real ACL and concurrent update checks |
 | 0.7.0 | Explicit Cluster/Sentinel compatibility and topology/load tests | Same-slot keys, fail-closed topology changes; no cross-slot atomicity claims |
-| 1.0 (not ready) | Stable public API when Blood and the library are ready | Compatibility and failure-mode review; no promises based on pre-alpha compiler ownership checking |
+| 0.8.0 (candidate) | Public API/storage contract, upgrade/rollback and resource safety, release readiness | Real v0.7 → candidate compatibility checks, fail-closed resource failures, release metadata and disclosure/contribution policy |
+| 0.9.0 (planned) | Representative performance/capacity, transport/topology robustness and explicitly selected algorithms | Verified accepted/denied and multi-identity load, broader exact-pin compatibility matrix, longer soak, genuine integration feedback |
+| 1.0.0-rc.1 (planned) | Freeze API and storage guarantees; repeat migration and failure tests, external security review | Document support and exclusions; no unsupported stable claims |
+| 1.0 (not ready) | Stable public API when Blood and the library are ready | Applicable upstream stable/verified transport gate, compatibility and failure-mode review; no promises based on pre-alpha compiler ownership checking |
 
 Do not add distributed locks, idempotency middleware, queueing, dashboards or a framework as part of the initial scope. Reassess later only if concrete users need them.
 
@@ -34,4 +37,4 @@ Do not add distributed locks, idempotency middleware, queueing, dashboards or a 
 - v0.5.0 adds safe cached-script execution, read-only inspection and an approximate weighted sliding-window counter. Existing fixed/rate keys do not change; restricted ACL deployments need explicit additional script abilities.
 - v0.6.0 provides central fixed-window policy updates without counter resets and explicit authorized exact-key resets. Dynamic policy configuration is durable control-plane data; missing state fails closed, and no static key migration is implicit.
 - v0.7.0 adds caller-owned topology discovery/slot validation and real Cluster/Sentinel fixtures, without replacing upstream Redis client routing or claiming partition-safe quota durability.
-- Stable 1.0 is deliberately gated on upstream Blood maturity and a supported deployment/upgrade policy. Current tests do not promise Redis Cluster, failover, eviction safety, or production-grade behavior.
+- Stable 1.0 is deliberately gated on upstream Blood maturity and a supported deployment/upgrade policy. Current tests do not promise automatic Redis Cluster routing, failover durability, eviction safety, or production-grade behavior. See [release and support policy](RELEASE.md) for publication gates and the tested matrix.

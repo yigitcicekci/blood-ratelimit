@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.7.0 (experimental; unreleased)
+## 0.8.0 (experimental; unreleased)
+
+- Document the public API, Redis data and operational contract; add pinned v0.7/candidate upgrade and rollback checks on real Redis and Valkey, and release metadata verification.
+- Add private vulnerability reporting, contribution guidance and a release/support policy. Pin both source packages and example manifests to the same candidate version, with a CI metadata check.
+- Keep the existing pinned Blood toolchain and fail-closed model; no stable/production or broader topology support claim.
+
+## 0.7.0 (experimental; development milestone)
 
 - Redis Cluster slot calculation and explicit same-slot combined admission/inspection checks, no key-format migration or automatic redirect.
 - Read-only Sentinel primary discovery against a caller-supplied trusted endpoint allowlist and observed primary role; no automatic reconnect, write replay or failover durability guarantee.

@@ -47,7 +47,14 @@ test "dynamic revision CAS changes limits without resetting consumed quota or TT
         assert denied.policy == lower && !denied.quota.allowed && denied.quota.remaining == 0 && denied.quota.retry_after_ms == denied.quota.reset_ms
         let read = peek_dynamic(mut c, scope, "api", "actor", 1)?
         assert read.policy == lower && !read.quota.eligible && read.quota.remaining == 0
+        // This weight could have fit revision 1, but not even an empty
+        // revision 2 window. Preserve InvalidPolicy for both operations.
         assert (try consume_dynamic(mut c, scope, "api", "actor", 6)) == .Err(Error.InvalidPolicy)
+        assert (try peek_dynamic(mut c, scope, "api", "actor", 6)) == .Err(Error.InvalidPolicy)
+        let untouched_counter = dynamic_counter_key(scope, "api", "untouched")?
+        assert (try consume_dynamic(mut c, scope, "api", "untouched", 6)) == .Err(Error.InvalidPolicy)
+        assert (try peek_dynamic(mut c, scope, "api", "untouched", 6)) == .Err(Error.InvalidPolicy)
+        assert c.pttl(untouched_counter)? == -2
         assert c.get_str(counter)? == .Some("7") && c.pttl(counter)? <= ttl
         let raised = DynamicPolicy { revision: 3, limit: 9, window_ms: 60_000 }
         assert configure_dynamic(mut operator, scope, "api", 2, 9, 60_000)? == .Applied(raised)
