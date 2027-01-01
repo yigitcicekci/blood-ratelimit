@@ -27,8 +27,10 @@ done
 [[ "$ready" == 1 ]] || { cat "$tmp/server.log"; exit 1; }
 export BLOOD_DEMO_SCOPE="native-test-$$"
 blood test --engine native --frozen
-python3 scripts/multiprocess.py --binary build/load-probe --redis-cli "$REDIS_CLI"
+python3 scripts/multiprocess.py --binary build/load-probe --redis-cli "$REDIS_CLI" --redis-pid "$pid"
 HTTP_DEMO="$PWD/build/http-demo" REDIS_PID="$pid" bash scripts/http-integration.sh
 wait "$pid" || true
 pid=""
 TLS_PROBE="$PWD/build/tls-probe" bash scripts/tls-integration.sh
+
+python3 scripts/response-loss.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe"

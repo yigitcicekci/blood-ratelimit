@@ -121,7 +121,7 @@ test "combined ACL preflight avoids partial writes when a later command is forbi
         let first = "blood-rl:v1:${scope.len()}:$scope:10:60000:actor"
         let second = "blood-rl:v1:${scope.len()}:$scope:10:60000:readonly"
         control.set_ex(second, "1", 60)?
-        let _ = control.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "+eval", "+get", "+pttl", "+set", "%RW~$first", "%RW~$second"])?
+        let _ = control.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "+eval", "+evalsha", "+get", "+pttl", "+set", "%RW~$first", "%RW~$second"])?
         let _ = c.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
         let policy = FixedPolicy { limit: 10, window_ms: 60_000 }
         // Demonstrate both permissions independently through the public API.

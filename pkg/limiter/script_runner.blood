@@ -1,0 +1,26 @@
+namespace blood_ratelimit
+
+/// Dispatch a fixed, library-owned script by its precomputed Redis SHA-1.
+/// Only a typed NOSCRIPT reply from the trusted Redis server proves the script
+/// was not run. All other errors (including transport and protocol failures)
+/// are ambiguous or terminal and must never retry. The supplied script must
+/// not itself return NOSCRIPT, and its digest must match the exact source.
+priv fn run_script(mut client: redis.Client, script: str, sha: str, keys: [str], args: [str], read_only: bool) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let command: Vec<str> = Vec.with_capacity(3 + keys.len() + args.len())
+    command.push(if read_only { "EVALSHA_RO" } else { "EVALSHA" })
+    command.push(sha.clone())
+    command.push("${keys.len()}")
+    for key in keys { command.push(key.clone()) }
+    for arg in args { command.push(arg.clone()) }
+    client.cmd_strs(command) catch {
+        redis.Error.Server(server) => {
+            if !server.is_noscript() { fail .Unavailable }
+            // Preserve read-only enforcement on the cache miss. A second failure
+            // is terminal, including a second NOSCRIPT or a lost EVAL response.
+            let _ = command.replace(0, if read_only { "EVAL_RO" } else { "EVAL" }) catch { _ => fail .Unavailable }
+            let _ = command.replace(1, script.clone()) catch { _ => fail .Unavailable }
+            client.cmd_strs(command) catch { _ => fail .Unavailable }
+        },
+        _ => fail .Unavailable,
+    }
+}

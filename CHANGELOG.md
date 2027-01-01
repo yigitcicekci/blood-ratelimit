@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0 (experimental; unreleased)
+
+- Use EVALSHA/EVALSHA_RO and fall back to the matching source script only on typed NOSCRIPT. No retries on permissions or ambiguous responses. Restricted ACLs must explicitly allow the new commands.
+- Read-only `peek` and `peek_all` observe quota without admission or extension, enforced by Redis read-only commands.
+- Weighted approximate Sliding Window Counter with bounded integer arithmetic, separate v3 keys, and combined mixed-policy admission.
+- Real cold/warm cache checks, response-loss/timeout no-replay regressions, and native mixed-budget/peek/sliding contention tests.
+
 ## 0.4.0 (experimental)
 
 - Optional fixed-cardinality metrics with redacted diagnostic outcomes.

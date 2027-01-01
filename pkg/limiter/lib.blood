@@ -38,10 +38,18 @@ pub struct FixedPolicy {
     pub window_ms: u64,
 }
 
+/// Approximate weighted two-window counter, aligned to Redis-time epoch windows.
+@derive(Copy, Eq, Show)
+pub struct SlidingPolicy {
+    pub limit: u64,
+    pub window_ms: u64,
+}
+
 @derive(Copy, Eq, Show)
 pub enum BudgetPolicy {
     Fixed(FixedPolicy),
     Rate(RatePolicy),
+    Sliding(SlidingPolicy),
 }
 
 /// Scope and identity are caller-chosen, bounded opaque identifiers.
@@ -69,12 +77,20 @@ pub struct CombinedDecision {
     pub budgets: Vec<BudgetDecision>,
 }
 
+/// Snapshot eligibility, not a reservation or permission to execute a request.
+pub struct Inspection {
+    pub eligible: bool,
+    pub retry_after_ms: u64,
+    pub budgets: Vec<BudgetDecision>,
+}
+
 priv struct PreparedBudget {
     key: str,
     limit: u64,
     period_ms: u64,
     weight: u64,
     rate: u64,
+    sliding: bool,
     max_ttl: u64,
 }
 
@@ -97,10 +113,36 @@ pub fn consume_rate(mut client: redis.Client, scope: str, identity: str, policy:
     consume_one(mut client, move prepared)?
 }
 
+/// Weighted two-window approximation. Not an exact rolling event log.
+pub fn consume_sliding(mut client: redis.Client, scope: str, identity: str, policy: SlidingPolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let prepared = prepare_budget(scope, identity, .Sliding(policy), weight)?
+    consume_one(mut client, move prepared)?
+}
+
+/// Read one current quota snapshot without charging or extending key lifetime.
+pub fn peek(mut client: redis.Client, budget: Budget) -> BudgetDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let prepared = prepare_budget(budget.scope, budget.identity, budget.policy, budget.weight)?
+    let snapshot = consume_prepared(mut client, [prepared], false)?
+    snapshot.budgets[0]
+}
+
+/// Inspect 1–16 distinct budgets atomically, without reserving capacity.
+/// Concurrent requests may change the result immediately.
+pub fn peek_all(mut client: redis.Client, budgets: [Budget]) -> Inspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let prepared = prepare_budgets(budgets)?
+    let snapshot = consume_prepared(mut client, prepared, false)?
+    Inspection { eligible: snapshot.allowed, retry_after_ms: snapshot.retry_after_ms, budgets: snapshot.budgets }
+}
+
 /// Admit across 1–16 distinct budgets with a single standalone Redis transition.
 /// Duplicate full storage keys are invalid even when the requested weights differ.
 /// On a normal denial no budget is charged. Never replay an ambiguous write.
 pub fn consume_all(mut client: redis.Client, budgets: [Budget]) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let prepared = prepare_budgets(budgets)?
+    consume_prepared(mut client, prepared, true)?
+}
+
+priv fn prepare_budgets(budgets: [Budget]) -> Vec<PreparedBudget> fails { Error } {
     if budgets.is_empty() || budgets.len() > 16 { fail .InvalidPolicy }
     let prepared: Vec<PreparedBudget> = []
     for budget in budgets {
@@ -110,7 +152,7 @@ pub fn consume_all(mut client: redis.Client, budgets: [Budget]) -> CombinedDecis
         }
         prepared.push(move next)
     }
-    consume_prepared(mut client, prepared)?
+    prepared
 }
 
 priv fn prepare_budget(scope: str, identity: str, policy: BudgetPolicy, weight: u64) -> PreparedBudget fails { Error } {
@@ -121,14 +163,23 @@ priv fn prepare_budget(scope: str, identity: str, policy: BudgetPolicy, weight: 
             }
             validate_identity(scope, identity)?
             let key = "blood-rl:v1:${scope.len()}:$scope:${fixed.limit}:${fixed.window_ms}:$identity"
-            PreparedBudget { key, limit: fixed.limit, period_ms: fixed.window_ms, weight, rate: 0, max_ttl: fixed.window_ms }
+            PreparedBudget { key, limit: fixed.limit, period_ms: fixed.window_ms, weight, rate: 0, sliding: false, max_ttl: fixed.window_ms }
         },
         .Rate(rate) => {
             validate_rate(rate, weight)?
             validate_identity(scope, identity)?
             let key = "blood-rl:v2:rate:${scope.len()}:$scope:${rate.tokens}:${rate.period_ms}:${rate.burst}:$identity"
             let max_ttl = (rate.burst * rate.period_ms + rate.tokens - 1) / rate.tokens
-            PreparedBudget { key, limit: rate.burst, period_ms: rate.period_ms, weight, rate: rate.tokens, max_ttl }
+            PreparedBudget { key, limit: rate.burst, period_ms: rate.period_ms, weight, rate: rate.tokens, sliding: false, max_ttl }
+        },
+        .Sliding(sliding) => {
+            // Bound integer products below 2^53 and two-window retention to one day.
+            if sliding.limit == 0 || sliding.limit > 1_000_000 || sliding.window_ms == 0 || sliding.window_ms > 43_200_000 || weight == 0 || weight > sliding.limit {
+                fail .InvalidPolicy
+            }
+            validate_identity(scope, identity)?
+            let key = "blood-rl:v3:sliding:${scope.len()}:$scope:${sliding.limit}:${sliding.window_ms}:$identity"
+            PreparedBudget { key, limit: sliding.limit, period_ms: sliding.window_ms, weight, rate: 0, sliding: true, max_ttl: 2 * sliding.window_ms }
         },
     }
 }

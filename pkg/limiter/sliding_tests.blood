@@ -1,0 +1,196 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "peek all is a noncharging snapshot for fixed smooth and sliding budgets" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let fixed = FixedPolicy { limit: 10, window_ms: 600_000 }
+        let rate = RatePolicy { tokens: 1, period_ms: 600_000, burst: 4 }
+        let sliding = SlidingPolicy { limit: 4, window_ms: 600_000 }
+        let fixed_key = "blood-rl:v1:${scope.len()}:$scope:10:600000:actor"
+        let rate_key = "blood-rl:v2:rate:${scope.len()}:$scope:1:600000:4:actor"
+        let sliding_key = "blood-rl:v3:sliding:${scope.len()}:$scope:4:600000:actor"
+        let budgets = [
+            Budget { scope: scope.clone(), identity: "actor", policy: .Fixed(fixed), weight: 3 },
+            Budget { scope: scope.clone(), identity: "actor", policy: .Rate(rate), weight: 1 },
+            Budget { scope: scope.clone(), identity: "actor", policy: .Sliding(sliding), weight: 3 },
+        ]
+        let fresh = peek_all(mut c, budgets)?
+        assert fresh.eligible && fresh.retry_after_ms == 0
+        assert fresh.budgets[0].remaining == 10 && fresh.budgets[1].remaining == 4 && fresh.budgets[2].remaining == 4
+        for row in fresh.budgets { assert row.eligible && row.reset_ms == 0 }
+        assert c.pttl(fixed_key)? == -2 && c.pttl(rate_key)? == -2 && c.pttl(sliding_key)? == -2
+        let first = consume_all(mut c, budgets)?
+        assert first.allowed && first.budgets[0].remaining == 7 && first.budgets[1].remaining == 3 && first.budgets[2].remaining == 1
+        let fixed_before = c.get_str(fixed_key)?
+        let rate_before = c.get_str(rate_key)?
+        let sliding_before = c.get_str(sliding_key)?
+        let ttl = c.pttl(sliding_key)?
+        let snapshot = peek_all(mut c, budgets)?
+        assert !snapshot.eligible && snapshot.budgets[0].eligible && snapshot.budgets[1].eligible && !snapshot.budgets[2].eligible
+        assert snapshot.budgets[0].remaining == 7 && snapshot.budgets[1].remaining == 3 && snapshot.budgets[2].remaining == 1
+        let denied = consume_all(mut c, budgets)?
+        assert !denied.allowed && denied.retry_after_ms > 0
+        assert c.get_str(fixed_key)? == fixed_before && c.get_str(rate_key)? == rate_before && c.get_str(sliding_key)? == sliding_before
+        assert c.pttl(sliding_key)? <= ttl
+    }
+}
+
+@tag("integration")
+test "sliding previous bucket weighting and retry agree with independent integer model" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        // Choose a bucket boundary at least 5s away to avoid incidental expiry
+        // during this test. The fixture uses real Redis TIME, never a mock clock.
+        let .Int(sample) = c.eval("local t=redis.call('TIME');return tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)", [], [])? else {
+            assert false
+            return
+        }
+        let now = sample.to_u64()
+        let period = 600_000u64
+        if period - now % period < 5000 { period = 601_000 }
+        if period - now % period < 5000 { period = 603_000 }
+        assert period - now % period >= 5000
+        let policy = SlidingPolicy { limit: 8, window_ms: period }
+        let key = "blood-rl:v3:sliding:${scope.len()}:$scope:8:$period:actor"
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);local w=tonumber(ARGV[1]);local left=w-now%w;local last=now-now%w-1;return redis.call('SET',KEYS[1],string.format('%.0f:0:8',last),'PX',left)", [key.clone()], ["$period"])?
+        let stored = c.get_str(key)?
+        let budget = Budget { scope: scope.clone(), identity: "actor", policy: .Sliding(policy), weight: 8 }
+        let snapshot = peek(mut c, budget)?
+        assert !snapshot.eligible && snapshot.reset_ms > 0 && snapshot.reset_ms <= period
+        // With previous count = 8 and no current count, estimate is
+        // 8*left/window. Full-cost retry is exactly the end of this window.
+        let expected_used = (8 * snapshot.reset_ms + period - 1) / period
+        assert snapshot.remaining == 8 - expected_used
+        assert snapshot.retry_after_ms == snapshot.reset_ms
+        assert c.get_str(key)? == stored
+        // Seed a full current bucket. At half of the next bucket, half the
+        // count decays; charging four has to wait until then.
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);local w=tonumber(ARGV[1]);return redis.call('SET',KEYS[1],string.format('%.0f:0:8',now),'PX',2*w-now%w)", [key.clone()], ["$period"])?
+        let next = peek(mut c, Budget { scope: scope.clone(), identity: "actor", policy: .Sliding(policy), weight: 4 })?
+        assert !next.eligible && next.remaining == 0
+        assert next.retry_after_ms + period / 2 == next.reset_ms
+    }
+}
+
+@tag("integration")
+test "sliding rejects malformed state missing expiry future time and shortened expiry" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = SlidingPolicy { limit: 8, window_ms: 60_000 }
+        let key = "blood-rl:v3:sliding:${scope.len()}:$scope:8:60000:actor"
+        let budget = Budget { scope: scope.clone(), identity: "actor", policy: .Sliding(policy), weight: 1 }
+        c.set_ex(key, "not-a-counter", 60)?
+        assert (try peek(mut c, budget)) == .Err(Error.InvalidState)
+        c.set(key, "1:0:1")?
+        assert (try consume_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        c.set_ex(key, "9007199254740990:0:1", 60)?
+        assert (try peek(mut c, budget)) == .Err(Error.InvalidState)
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);return redis.call('SET',KEYS[1],string.format('%.0f:0:8',now),'PX',1000)", [key.clone()], [])?
+        assert (try consume_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);return redis.call('SET',KEYS[1],string.format('%.0f:8:8',now),'PX',120000-now%60000)", [key.clone()], [])?
+        assert (try peek(mut c, budget)) == .Err(Error.InvalidState)
+        let _ = c.del(key)?
+    }
+}
+
+@tag("integration")
+test "sliding quota expires and read-only snapshot never refreshes TTL" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = SlidingPolicy { limit: 2, window_ms: 300 }
+        let key = "blood-rl:v3:sliding:${scope.len()}:$scope:2:300:actor"
+        let budget = Budget { scope: scope.clone(), identity: "actor", policy: .Sliding(policy), weight: 2 }
+        let first = consume_sliding(mut c, scope, "actor", policy, 2)?
+        assert first.allowed && first.remaining == 0 && first.reset_ms <= 600
+        let before = c.pttl(key)?
+        let stored = c.get_str(key)?
+        let snapshot = peek(mut c, budget)?
+        assert !snapshot.eligible
+        assert c.get_str(key)? == stored && c.pttl(key)? <= before
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while c.pttl(key)? >= 0 && std.sys.Clock.now() < deadline {}
+        assert c.pttl(key)? == -2
+        let empty = peek(mut c, budget)?
+        assert empty.eligible && empty.remaining == 2 && empty.reset_ms == 0 && c.pttl(key)? == -2
+        assert consume_sliding(mut c, scope, "actor", policy, 2)?.allowed
+    }
+}
+
+@tag("integration")
+test "peek and consume accept sixteen distinct mixed budgets and reject larger or duplicate sets" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let budgets: Vec<Budget> = []
+        for i in 0..16 {
+            let policy: BudgetPolicy = if i % 3 == 0 {
+                .Fixed(FixedPolicy { limit: 10, window_ms: 600_000 })
+            } else if i % 3 == 1 {
+                .Rate(RatePolicy { tokens: 1, period_ms: 600_000, burst: 10 })
+            } else {
+                .Sliding(SlidingPolicy { limit: 10, window_ms: 600_000 })
+            }
+            budgets.push(Budget { scope: scope.clone(), identity: "$i", policy, weight: 2 })
+        }
+        let snapshot = peek_all(mut c, budgets)?
+        assert snapshot.eligible && snapshot.budgets.len() == 16
+        for row in snapshot.budgets { assert row.remaining == 10 && row.reset_ms == 0 }
+        let result = consume_all(mut c, budgets)?
+        assert result.allowed && result.budgets.len() == 16
+        for row in result.budgets { assert row.remaining == 8 }
+        let larger = Budget { scope: scope.clone(), identity: "17", policy: .Sliding(SlidingPolicy { limit: 10, window_ms: 600_000 }), weight: 2 }
+        budgets.push(move larger)
+        assert (try consume_all(mut c, budgets)).is_err() && (try peek_all(mut c, budgets)).is_err()
+        assert (try peek_all(mut c, [])).is_err()
+        let dup = [
+            Budget { scope: scope.clone(), identity: "same", policy: .Sliding(SlidingPolicy { limit: 10, window_ms: 600_000 }), weight: 2 },
+            Budget { scope: scope.clone(), identity: "same", policy: .Sliding(SlidingPolicy { limit: 10, window_ms: 600_000 }), weight: 3 },
+        ]
+        assert (try peek_all(mut c, dup)).is_err() && (try consume_all(mut c, dup)).is_err()
+        let invalid = try consume_sliding(mut c, scope, "actor", SlidingPolicy { limit: 1_000_001, window_ms: 1000 }, 1)
+        assert invalid == .Err(Error.InvalidPolicy)
+        assert (try consume_sliding(mut c, scope, "actor", SlidingPolicy { limit: 1, window_ms: 43_200_001 }, 1)).is_err()
+    }
+}
+
+@tag("integration")
+test "peek is authorized by read-only Redis ACL and cannot debit through that connection" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let user = "peek-$scope"
+        let key = "blood-rl:v3:sliding:${scope.len()}:$scope:4:60000:actor"
+        let policy = SlidingPolicy { limit: 4, window_ms: 60_000 }
+        let _ = control.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "+eval_ro", "+evalsha_ro", "+get", "+pttl", "+time", "%R~$key"])?
+        let _ = c.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
+        let budget = Budget { scope: scope.clone(), identity: "actor", policy: .Sliding(policy), weight: 1 }
+        let snapshot = peek(mut c, budget)?
+        assert snapshot.eligible && snapshot.remaining == 4 && control.pttl(key)? == -2
+        assert (try consume_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.Unavailable)
+        assert control.pttl(key)? == -2
+        assert consume_sliding(mut control, scope, "actor", policy, 1)?.allowed
+        let stored = control.get_str(key)?
+        let existing = peek(mut c, budget)?
+        assert existing.eligible && existing.remaining == 3 && control.get_str(key)? == stored
+        let _ = control.cmd_strs(["ACL", "DELUSER", user])?
+    }
+}
