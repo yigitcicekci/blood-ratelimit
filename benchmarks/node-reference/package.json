@@ -1,0 +1,11 @@
+{
+  "name": "blood-ratelimit-node-reference-benchmark",
+  "version": "0.0.1",
+  "private": true,
+  "description": "Optional isolated accepted-path reference; not a Blood runtime dependency",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "ioredis": "6.2.0",
+    "rate-limiter-flexible": "11.10.0"
+  }
+}

@@ -1,0 +1,194 @@
+name: Extended native compatibility
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/extended.yml'
+      - 'docs/EXTENDED_VERIFICATION.md'
+      - 'docs/RELEASE.md'
+  schedule:
+    - cron: '27 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: extended-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.arch }} / ${{ matrix.backend }} ${{ matrix.version }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      # The required native workflow already verifies x86_64 with baseline
+      # Redis and Valkey. Extend that coverage without duplicating those jobs.
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            backend: redis
+            version: '8.12.2'
+          - runner: ubuntu-24.04
+            arch: x86_64
+            backend: valkey
+            version: '9.2.2'
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            backend: redis
+            version: '7.4.12'
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            backend: redis
+            version: '8.12.2'
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            backend: valkey
+            version: '8.1.13'
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            backend: valkey
+            version: '9.2.2'
+    env:
+      BLOOD_NO_VERDICT_CACHE: '1'
+      BLOOD_CPU: generic
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      BACKEND: ${{ matrix.backend }}
+      BACKEND_VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact source revision
+        shell: bash
+        env:
+          SOURCE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REV"
+      - name: Install verified native Blood toolchain
+        shell: bash
+        run: |
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          case "$EXPECTED_ARCH" in
+            x86_64)
+              artifact=blood-0.0.30-linux-x86_64.tar.gz
+              checksum=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
+              ;;
+            aarch64)
+              artifact=blood-0.0.30-linux-arm64.tar.gz
+              checksum=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387
+              ;;
+            *) echo "Unrecognized architecture: $EXPECTED_ARCH" >&2; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 "https://github.com/anomalyco/blood/releases/download/v0.0.30/$artifact" -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "$checksum  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          test -x "$RUNNER_TEMP/blood/blood"
+          test -s "$RUNNER_TEMP/blood/std-store/sysroot.k2"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" --version
+          compiler="$(command -v clang-18)"
+          "$compiler" --version
+          echo "BLOOD_CC=$compiler" >> "$GITHUB_ENV"
+      - name: Build exact TLS and Lua capable datastore
+        shell: bash
+        run: |
+          extra=()
+          case "$BACKEND:$BACKEND_VERSION" in
+            redis:7.4.12)
+              url=https://download.redis.io/releases/redis-7.4.12.tar.gz
+              checksum=56588ee1648539556f2b6cf4e873e3734afbbe40fa952fec2fcd6b6d7dae2924
+              ;;
+            redis:8.12.2)
+              url=https://download.redis.io/releases/redis-8.12.2.tar.gz
+              checksum=4e8d8d5d9922eff2357a1c091bf1dc88438c3cded5dd1a826b38d0a8dd667c00
+              ;;
+            valkey:8.1.13)
+              url=https://github.com/valkey-io/valkey/archive/refs/tags/8.1.13.tar.gz
+              checksum=a7209703940c745f2b687c41d6f0b902e07037da2ba32093e9c5f29fa1fb9ccc
+              ;;
+            valkey:9.2.2)
+              url=https://github.com/valkey-io/valkey/archive/refs/tags/9.2.2.tar.gz
+              checksum=3f9c5968701a17f16497f77396e2d1ea658c65533a455a0584d7d93fb6c072c8
+              # Lua is a separately built static engine on this release.
+              extra=(BUILD_LUA=static BUILD_RDMA=no BUILD_ZSTD=no)
+              ;;
+            *) echo "Unrecognized datastore version" >&2; exit 1 ;;
+          esac
+          curl --fail --show-error --silent --location --retry 2 --max-time 180 "$url" -o "$RUNNER_TEMP/backend.tar.gz"
+          echo "$checksum  $RUNNER_TEMP/backend.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/backend"
+          tar -xzf "$RUNNER_TEMP/backend.tar.gz" -C "$RUNNER_TEMP/backend" --strip-components=1
+          # Only core server and CLI targets. Do not run Redis module bootstrap
+          # or the top-level multi-target recursive make; build one dependency graph.
+          cc --version
+          if ! make -C "$RUNNER_TEMP/backend/src" -j2 MALLOC=libc OPT=-O2 OPTIMIZATION=-O2 BUILD_TLS=yes "${extra[@]}" "$BACKEND-server" "$BACKEND-cli" > "$RUNNER_TEMP/datastore-build.log" 2>&1; then
+            grep -nE 'Error |error:|fatal error:|Killed|No rule to make|undefined reference' "$RUNNER_TEMP/datastore-build.log" | head -n 80 || true
+            tail -100 "$RUNNER_TEMP/datastore-build.log"
+            exit 1
+          fi
+          server="$RUNNER_TEMP/backend/src/$BACKEND-server"
+          cli="$RUNNER_TEMP/backend/src/$BACKEND-cli"
+          test -x "$server" && test -x "$cli"
+          "$server" --version
+          "$server" --version | grep -F "v=$BACKEND_VERSION "
+          echo "REDIS_SERVER=$server" >> "$GITHUB_ENV"
+          echo "REDIS_CLI=$cli" >> "$GITHUB_ENV"
+      - name: Resolve locked dependencies and check source
+        shell: bash
+        run: |
+          bash scripts/check-release.sh
+          cmp LICENSE pkg/limiter/LICENSE
+          cmp LICENSE pkg/http_adapter/LICENSE
+          blood pkg fetch
+          blood check --frozen
+          blood lint --frozen
+          git diff --exit-code -- package.lock
+      - name: Build native test entrypoints
+        shell: bash
+        run: |
+          mkdir -p build
+          blood build load_probe.main --release -o build/load-probe --frozen
+          blood build load_probe.topology.main --release -o build/topology-probe --frozen
+          blood build http_demo.main --release -o build/http-demo --frozen
+          # Fetch the upstream hash-pinned native AWS-LC archive on first build.
+          blood build tls_probe.main --release -o build/tls-probe
+          git diff --exit-code -- package.lock
+          blood build tls_probe.main --release -o build/tls-probe --frozen
+      - name: Run real database, multiprocess and TLS tests
+        shell: bash
+        run: |
+          bash scripts/verify-integration.sh
+          python3 scripts/topology-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/topology-probe"
+          python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe" --seconds 120
+      - name: Verify v0.7 quota state across rolling upgrade and rollback
+        shell: bash
+        env:
+          BASELINE_REV: 3a4bc5cd9e8590c81e3ee1308a11d5a21fe83525
+        run: |
+          baseline="$RUNNER_TEMP/blood-v07-baseline"
+          mkdir -p "$baseline"
+          git -C "$baseline" init --quiet
+          git -C "$baseline" fetch --no-tags --depth 1 https://github.com/yigitcicekci/blood-ratelimit.git "$BASELINE_REV"
+          git -C "$baseline" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$baseline" rev-parse HEAD)" = "$BASELINE_REV"
+          (
+            cd "$baseline"
+            blood pkg fetch
+            blood build load_probe.main --release -o "$RUNNER_TEMP/blood-v07-load-probe" --frozen
+            git diff --exit-code -- package.lock
+          )
+          python3 scripts/upgrade-compat.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --old-binary "$RUNNER_TEMP/blood-v07-load-probe" --candidate-binary "$PWD/build/load-probe"
+      - name: Verify standalone consumers from exact Git commit
+        if: matrix.backend == 'redis' && matrix.version == '8.12.2'
+        shell: bash
+        env:
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          SOURCE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/consumer-smoke.sh

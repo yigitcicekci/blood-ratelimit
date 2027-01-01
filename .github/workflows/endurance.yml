@@ -1,0 +1,17 @@
+name: Native one-hour endurance
+on:
+  pull_request:
+    paths:
+      - 'docs/RELEASE.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  endurance:
+    # The same-commit reusable workflow selects only the long profile. Keep
+    # its own path out of the PR trigger; benchmark-development PRs stay short.
+    uses: ./.github/workflows/benchmark.yml
+    with:
+      profile: one-hour
