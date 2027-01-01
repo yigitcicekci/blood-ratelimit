@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (experimental; unreleased)
+## 0.4.0 (experimental)
 
 - Optional fixed-cardinality metrics with redacted diagnostic outcomes.
 - Independent native verification of the combined API and new metrics.
