@@ -69,6 +69,8 @@ jobs:
       - name: Resolve locked dependencies and check source
         shell: bash
         run: |
+          cmp LICENSE pkg/limiter/LICENSE
+          cmp LICENSE pkg/http_adapter/LICENSE
           blood pkg fetch
           blood check --frozen
           blood lint --frozen

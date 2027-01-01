@@ -9,16 +9,17 @@ Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis
 
 ## Install from Git
 
-In a standalone Blood project, pin a reviewed commit (or release tag after it exists) rather than an unbounded branch. For example, the core package can be previewed without modifying the consumer:
+Blood 0.0.30 uses Git repositories and version tags for third-party packages, rather than a central registry. Install from an immutable reviewed commit, or from the `v0.4.0` tag **once it is published**. See the [version-matched upstream package guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/packages.md).
 
 ```sh
-# Set REV to the full Git commit SHA you intend to install.
-blood pkg add https://github.com/yigitcicekci/blood-ratelimit.git --name=blood_ratelimit --path=pkg/limiter --rev="$REV" --dry-run
-# Optional HTTP package resolves the core at the same immutable commit.
-blood pkg add https://github.com/yigitcicekci/blood-ratelimit.git --name=blood_ratelimit_http --path=pkg/http_adapter --rev="$REV" --dry-run
+# After v0.4.0 is tagged, preview package resolution and capability requirements.
+blood pkg add github:yigitcicekci/blood-ratelimit@v0.4.0 --name=blood_ratelimit --path=pkg/limiter --dry-run
+blood pkg add github:yigitcicekci/blood-ratelimit@v0.4.0 --name=blood_ratelimit_http --path=pkg/http_adapter --dry-run
 ```
 
-Grant only the explicitly listed capabilities on your consumer's manifest; then add the package, lock dependencies and run `blood check --frozen`. Both package names must be explicit because the directory names differ. A consumer that names core types when calling the HTTP adapter declares both packages directly, at the same revision (Blood enforces direct dependency visibility). See the [standalone consumer smoke test](scripts/consumer-smoke.sh) for the tested dependency/grant manifests. The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
+Before the tag exists, replace `@v0.4.0` with `@<reviewed-40-character-commit-SHA>`. The core is sufficient for callers that do not use Blood's HTTP package. Grant only the required capabilities in your standalone `package.blood`, then run `blood pkg lock` and `blood check --frozen`. Commit the generated lockfile. The HTTP adapter and core must both resolve to the same immutable revision when using public core types.
+
+For ready-to-use manifest examples and grant details, see [installation](docs/INSTALL.md). The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
 
 ## API
 
@@ -67,7 +68,7 @@ Multi-key admission uses `redis.acl_check_cmd` (Redis 7.0+); this release is tes
 - Fixed windows begin at the first admitted request, preserve the v1 key/counter layout, and automatically expire.
 - The rate budget uses a GCRA-equivalent virtual debt: each token costs `period_ms` integer units; Redis server time decays debt by `tokens` units per millisecond. This is mathematically equivalent to a continuously replenished token bucket at millisecond resolution. One engine, no duplicate token-bucket/GCRA code or floating-point state. It uses a separate versioned key.
 - Weights are positive and cannot exceed the fixed limit or configured burst. Fixed limit <=1e9, period/window <=86,400,000 ms. Continuous rate and burst <=1e6; the full refill horizon is at most one day. All intermediate integer values are within the exact integer range of Redis's Lua numbers.
-- Scope (1–64 bytes) and opaque identity (1–128 bytes) are caller-provided bounded identifiers. Different policies are isolated. A policy configuration change intentionally creates a new budget. Deploy a change deliberately; never trust an arbitrary client-provided scope or weight.
+- Scope (1–64 bytes) and opaque identity (1–128 bytes) are caller-provided bounded identifiers and are stored verbatim in Redis keys; the library does not hash them. Derive tenant-scoped opaque identifiers in the application (e.g. keyed HMAC for guessable inputs), and never pass credentials or raw personal identifiers. Different policies are isolated. A policy configuration change intentionally creates a new budget. Deploy a change deliberately; never trust an arbitrary client-provided scope or weight.
 - Existing malformed counters, missing expiry, inconsistent smooth-budget TTL, future stored timestamps (clock rollback), and unexpected protocol replies fail closed while the state still exists. The fixed-window v1 counter alone cannot detect a manually shortened live TTL; expiry or missing state still cannot be distinguished from a legitimate fresh window. I/O error or ambiguous write returns `Unavailable`; do not automatically replay a mutation.
 - Redis is the authority. There is no SQL or local-memory fallback. Eviction/loss of committed state may restart a budget; fixed-window boundaries and upstream server clock jumps have documented limitations. Use dedicated noeviction capacity and explicit recovery policy for strict limits. Sentinel, Cluster, failover/partition correctness, eviction safety and exact global guarantees are **not** claimed.
 
