@@ -4,7 +4,9 @@ namespace blood_ratelimit
 /// without interleaved commands. Normal quota denials and malformed states do not
 /// mutate any budget; Redis does not roll back unexpected runtime write errors.
 priv const CONSUME_ALL: str = """
-local commit = ARGV[1] == '1'
+local partial = ARGV[1] == '2'
+local commit = ARGV[1] == '1' or partial
+if partial and (#KEYS ~= 1 or tonumber(ARGV[5]) <= 0) then return {-1} end
 local states = {}
 local all_allowed = 1
 local max_retry = 0
@@ -48,7 +50,6 @@ for i = 1, #KEYS do
   elseif rate > 0 then
     -- Debt in token-period units.
     local capacity = limit * period
-    local charge = weight * period
     local max_ttl = math.ceil(capacity / rate)
     local debt = 0
     if value then
@@ -71,10 +72,13 @@ for i = 1, #KEYS do
         debt = debt - elapsed * rate
       end
     end
-    state.eligible = charge <= capacity - debt
     state.remaining = math.floor((capacity - debt) / period)
+    if partial then weight = math.min(weight, state.remaining) end
+    local charge = weight * period
+    state.eligible = weight > 0 and charge <= capacity - debt
     state.reset = math.ceil(debt / rate)
-    state.retry = state.eligible and 0 or math.ceil((debt + charge - capacity) / rate)
+    state.retry = state.eligible and 0 or math.ceil((debt + (partial and period or charge) - capacity) / rate)
+    if partial then state.granted = weight end
     state.after_remaining = math.floor((capacity - debt - charge) / period)
     state.after_reset = math.ceil((debt + charge) / rate)
     state.command = {'SET', key, string.format('%.0f:%.0f', debt + charge, now), 'PX', state.after_reset}
@@ -156,6 +160,11 @@ if commit and all_allowed == 1 then
     redis.call(unpack(state.command))
   end
 end
+if partial then
+  local state = states[1]
+  return {state.granted, state.eligible and state.after_remaining or state.remaining,
+          state.eligible and state.after_reset or state.reset, state.retry}
+end
 local result = {all_allowed, max_retry}
 for _, state in ipairs(states) do
   result[#result + 1] = state.eligible and 1 or 0
@@ -167,7 +176,7 @@ return result
 """
 
 // Redis script cache address. Covered by the digest and real SCRIPT LOAD tests.
-priv const CONSUME_ALL_SHA: str = "12ac86251441bcf6fdd9cca2837822ee3a219c3d"
+priv const CONSUME_ALL_SHA: str = "c4d63521231056306c83029ddbae33a030c36c20"
 
 priv fn consume_one(mut client: redis.Client, move prepared: PreparedBudget) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let result = consume_prepared(mut client, [prepared], true)?
@@ -269,4 +278,70 @@ test "combined decoder enforces fixed and smooth retry and reset invariants" {
 
 test "limiter script digest matches exact source bytes" {
     assert std.text.to_hex(std.crypto.sha1(std.bytes.of_str(CONSUME_ALL)).to_vec()) == CONSUME_ALL_SHA
+}
+
+/// Partial mode is intentionally standalone and rate-only. It shares the debt
+/// transition and cached script runner with ordinary exact-weight admission.
+priv fn consume_partial_prepared(mut client: redis.Client, budget: PreparedBudget) -> PartialQuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let args = ["2", "${budget.limit}", "${budget.period_ms}", "${budget.weight}", "${budget.rate}"]
+    let reply = run_script(mut client, CONSUME_ALL, CONSUME_ALL_SHA, [budget.key.clone()], args, false)?
+    parse_partial_reply(reply, budget)?
+}
+
+priv fn parse_partial_reply(reply: redis.Value, budget: PreparedBudget) -> PartialQuotaDecision fails { Error } {
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() != 4 || budget.rate == 0 || budget.sliding { fail .InvalidState }
+    let .Int(grant) = values[0] else { fail .InvalidState }
+    let .Int(remaining) = values[1] else { fail .InvalidState }
+    let .Int(reset_ms) = values[2] else { fail .InvalidState }
+    let .Int(retry_ms) = values[3] else { fail .InvalidState }
+    if grant < 0 || remaining < 0 || reset_ms <= 0 || retry_ms < 0 { fail .InvalidState }
+    let granted = grant.to_u64()
+    let rem = remaining.to_u64()
+    let reset = reset_ms.to_u64()
+    let retry = retry_ms.to_u64()
+    if granted > budget.weight || rem > budget.limit - granted || reset > budget.max_ttl || retry > reset { fail .InvalidState }
+    if granted < budget.weight && rem != 0 { fail .InvalidState }
+    if (granted == 0) != (retry > 0) { fail .InvalidState }
+    // Require a feasible integer post-operation debt consistent with the
+    // grant, remaining whole tokens and exact ceil-based reset/retry delays.
+    let max_debt = (budget.limit - rem) * budget.period_ms
+    if max_debt == 0 { fail .InvalidState }
+    let min_debt = if max_debt >= budget.period_ms { max_debt - budget.period_ms + 1 } else { 1 }
+    let low = std.num.max(std.num.max(min_debt, granted * budget.period_ms), (reset - 1) * budget.rate + 1)
+    let high = std.num.min(max_debt, reset * budget.rate)
+    if granted == 0 {
+        let base = (budget.limit - 1) * budget.period_ms
+        low = std.num.max(low, base + (retry - 1) * budget.rate + 1)
+        high = std.num.min(high, base + retry * budget.rate)
+    }
+    if low > high { fail .InvalidState }
+    PartialQuotaDecision { granted, remaining: rem, reset_ms: reset, retry_after_ms: retry }
+}
+
+test "partial decoder rejects malformed impossible or inconsistent grants" {
+    let budget = prepare_budget("scope", "actor", .Rate(RatePolicy { tokens: 3, period_ms: 1000, burst: 5 }), 4)?
+    let good = parse_partial_reply(.Array([.Int(4), .Int(1), .Int(1334), .Int(0)]), budget)?
+    assert good.granted == 4 && good.remaining == 1
+    let zero = parse_partial_reply(.Array([.Int(0), .Int(0), .Int(1667), .Int(334)]), budget)?
+    assert zero.granted == 0 && zero.retry_after_ms == 334
+    let partial_grant = parse_partial_reply(.Array([.Int(2), .Int(0), .Int(1500), .Int(0)]), budget)?
+    assert partial_grant.granted == 2
+    let malformed: Vec<redis.Value> = [
+        .Array([.Int(-1)]),
+        .Array([.Int(5), .Int(0), .Int(1667), .Int(0)]),
+        .Array([.Int(2), .Int(1), .Int(1334), .Int(0)]),
+        .Array([.Int(4), .Int(2), .Int(1334), .Int(0)]),
+        .Array([.Int(0), .Int(0), .Int(1500), .Int(0)]),
+        .Array([.Int(2), .Int(0), .Int(1500), .Int(1)]),
+        .Array([.Int(0), .Int(0), .Int(1667), .Int(1)]),
+        .Array([.Int(4), .Int(1), .Int(1000), .Int(0)]),
+        .Array([.Int(0), .Int(0), .Int(0), .Int(334)]),
+        .Array([.Int(4), .Int(0), .Int(1668), .Int(0)]),
+        .Array([.Int(4), .Int(0), .Int(1500), .Int(-1)]),
+        .Array([.Int(4), .Int(0), .Bulk([49u8]), .Int(0)]),
+    ]
+    for bad in malformed {
+        assert (try parse_partial_reply(bad, budget)).is_err()
+    }
 }
