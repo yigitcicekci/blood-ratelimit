@@ -29,6 +29,13 @@ test "import remote core policy and public decision" {
     let policy = blood_ratelimit.RatePolicy { tokens: 10, period_ms: 1000, burst: 20 }
     let result = blood_ratelimit.QuotaDecision { allowed: true, remaining: 19, reset_ms: 100, retry_after_ms: 0 }
     assert policy.burst == 20 && result.allowed
+    let fixed = blood_ratelimit.FixedPolicy { limit: 10, window_ms: 1000 }
+    let budget = blood_ratelimit.Budget { scope: "api", identity: "opaque", policy: .Fixed(fixed), weight: 1 }
+    assert budget.weight == 1
+    let metrics = blood_ratelimit.Metrics.new()
+    let outcome = blood_ratelimit.MetricOutcome.from_quota(.Ok(result))
+    metrics.record(outcome)
+    assert metrics.count(.Allowed) == 1
 }
 BLOOD
 cat > "$tmp/adapter/package.blood" <<MANIFEST
@@ -54,6 +61,12 @@ namespace adapter_consumer
 test "import the remote optional adapter and its locked sibling core" {
     let err: Result<blood_ratelimit.QuotaDecision, blood_ratelimit.Error> = .Err(.Unavailable)
     let .Some(response) = blood_ratelimit_http.rejection(err) else {
+        assert false
+        return
+    }
+    assert response.status == 503
+    let err: Result<blood_ratelimit.CombinedDecision, blood_ratelimit.Error> = .Err(.Unavailable)
+    let .Some(response) = blood_ratelimit_http.rejection_combined(err) else {
         assert false
         return
     }

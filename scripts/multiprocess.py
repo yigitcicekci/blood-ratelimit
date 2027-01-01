@@ -30,9 +30,10 @@ def main():
             if line.startswith("cmdstat_eval:"):
                 return int(line.split("calls=", 1)[1].split(",", 1)[0])
         return 0
-    for mode in ("fixed", "weighted", "rate", "weighted-rate"):
-        weight = 3 if "weighted" in mode else 1
-        expected = 10 // weight
+    for mode in ("fixed", "weighted", "rate", "weighted-rate", "combined", "combined-reverse"):
+        combined = mode.startswith("combined")
+        weight = 3 if "weighted" in mode or combined else 1
+        expected = (7 if combined else 10) // weight
         for workers in (20, 100):
             gate = threading.Barrier(workers)
             scope = uuid.uuid4().hex
@@ -54,7 +55,13 @@ def main():
                 result = list(pool.map(run, range(workers)))
             trial_s = time.perf_counter() - trial_start
             accepted = sum(r[0] for r in result)
-            if "rate" in mode:
+            if combined:
+                key = f"blood-rl:v2:rate:{len(scope)}:{scope}:1:60000:7:same"
+                fixed_key = f"blood-rl:v1:{len(scope)}:{scope}:10:60000:same"
+                fixed_count = subprocess.check_output(cli + ["GET", fixed_key], text=True).strip()
+                if fixed_count != str(expected * weight):
+                    raise RuntimeError(f"Atomic debit mismatch: fixed={fixed_count}, expected={expected * weight}")
+            elif "rate" in mode:
                 key = f"blood-rl:v2:rate:{len(scope)}:{scope}:1:60000:10:same"
             else:
                 key = f"blood-rl:v1:{len(scope)}:{scope}:10:60000:same"
@@ -65,7 +72,9 @@ def main():
             memory = int(subprocess.check_output(cli + ["MEMORY", "USAGE", key], text=True).strip())
             if accepted != expected or trial_s >= 60:
                 raise RuntimeError(f"Quota invariant violated: mode={mode}, accepted={accepted}, counter={counter}")
-            if "rate" in mode:
+            if combined:
+                memory += int(subprocess.check_output(cli + ["MEMORY", "USAGE", fixed_key], text=True).strip())
+            if "rate" in mode or combined:
                 debt, stamp = (int(value) for value in counter.split(":"))
                 # Refill between admissions can lower debt by at most the trial's elapsed
                 # milliseconds (rate=1 debt unit per ms), plus an allowance for timer sampling.
@@ -73,6 +82,8 @@ def main():
                     raise RuntimeError(f"Unexpected stored virtual debt: {counter}")
             elif counter != str(expected * weight):
                 raise RuntimeError(f"Unexpected stored counter: {counter}")
+            if combined:
+                counter = f"fixed={fixed_count}, rate={counter}"
             elapsed = sorted(r[1] for r in result)
             request_ms = sorted(n / 1_000_000 for r in result for n in r[2])
             def percentile(p):

@@ -55,7 +55,14 @@ jobs:
           echo "$BACKEND_SHA  $RUNNER_TEMP/backend.tar.gz" | sha256sum -c -
           mkdir "$RUNNER_TEMP/backend"
           tar -xzf "$RUNNER_TEMP/backend.tar.gz" -C "$RUNNER_TEMP/backend" --strip-components=1
-          make -C "$RUNNER_TEMP/backend" -j2 MALLOC=libc OPT=-O2 BUILD_TLS=yes "$BACKEND-server" "$BACKEND-cli" > "$RUNNER_TEMP/datastore-build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/datastore-build.log"; exit 1; }
+          # The top-level Makefile starts a separate recursive make per named target.
+          # Build both binaries in one src dependency graph to avoid racing shared objects.
+          cc --version
+          if ! make -C "$RUNNER_TEMP/backend/src" -j2 MALLOC=libc OPT=-O2 BUILD_TLS=yes "$BACKEND-server" "$BACKEND-cli" > "$RUNNER_TEMP/datastore-build.log" 2>&1; then
+            grep -nE 'Error |error:|fatal error:|Killed|No rule to make|undefined reference' "$RUNNER_TEMP/datastore-build.log" | head -n 80 || true
+            tail -100 "$RUNNER_TEMP/datastore-build.log"
+            exit 1
+          fi
           echo "REDIS_SERVER=$RUNNER_TEMP/backend/src/$BACKEND-server" >> "$GITHUB_ENV"
           echo "REDIS_CLI=$RUNNER_TEMP/backend/src/$BACKEND-cli" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/backend/src/$BACKEND-server" --version

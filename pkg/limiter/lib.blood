@@ -31,6 +31,53 @@ pub enum Error {
     InvalidState,
 }
 
+/// A fixed window beginning with its first admitted request.
+@derive(Copy, Eq, Show)
+pub struct FixedPolicy {
+    pub limit: u64,
+    pub window_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BudgetPolicy {
+    Fixed(FixedPolicy),
+    Rate(RatePolicy),
+}
+
+/// Scope and identity are caller-chosen, bounded opaque identifiers.
+/// Include the tenant in per-tenant scopes or identities before calling this library.
+pub struct Budget {
+    pub scope: str,
+    pub identity: str,
+    pub policy: BudgetPolicy,
+    pub weight: u64,
+}
+
+/// Eligibility is the local budget's ability to admit the requested weight.
+/// Remaining and reset describe actual state after the combined operation, not hypothetical charges.
+@derive(Copy, Eq, Show)
+pub struct BudgetDecision {
+    pub eligible: bool,
+    pub remaining: u64,
+    pub reset_ms: u64,
+    pub retry_after_ms: u64,
+}
+
+pub struct CombinedDecision {
+    pub allowed: bool,
+    pub retry_after_ms: u64,
+    pub budgets: Vec<BudgetDecision>,
+}
+
+priv struct PreparedBudget {
+    key: str,
+    limit: u64,
+    period_ms: u64,
+    weight: u64,
+    rate: u64,
+    max_ttl: u64,
+}
+
 /// Compatible with v0.0.1; shares the existing fixed-window counter.
 pub fn consume(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64) -> Decision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let decision = consume_weighted(mut client, scope, identity, limit, window_ms, 1)?
@@ -39,21 +86,51 @@ pub fn consume(mut client: redis.Client, scope: str, identity: str, limit: u64, 
 
 /// Scope and identity are bounded, opaque identifiers, not credentials or raw personal data.
 pub fn consume_weighted(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
-    if limit == 0 || limit > 1_000_000_000 || window_ms == 0 || window_ms > 86_400_000 || weight == 0 || weight > limit {
-        fail .InvalidPolicy
-    }
-    validate_identity(scope, identity)?
-    let key = "blood-rl:v1:${scope.len()}:$scope:$limit:$window_ms:$identity"
-    consume_key(mut client, move key, limit, window_ms, weight)?
+    let prepared = prepare_budget(scope, identity, .Fixed(FixedPolicy { limit, window_ms }), weight)?
+    consume_one(mut client, move prepared)?
 }
 
 /// Distributed continuous token bucket (GCRA-equivalent virtual debt).
 /// Uses Redis TIME in milliseconds and exact bounded integer arithmetic.
 pub fn consume_rate(mut client: redis.Client, scope: str, identity: str, policy: RatePolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
-    validate_rate(policy, weight)?
-    validate_identity(scope, identity)?
-    let key = "blood-rl:v2:rate:${scope.len()}:$scope:${policy.tokens}:${policy.period_ms}:${policy.burst}:$identity"
-    consume_rate_key(mut client, move key, policy, weight)?
+    let prepared = prepare_budget(scope, identity, .Rate(policy), weight)?
+    consume_one(mut client, move prepared)?
+}
+
+/// Admit across 1–16 distinct budgets with a single standalone Redis transition.
+/// Duplicate full storage keys are invalid even when the requested weights differ.
+/// On a normal denial no budget is charged. Never replay an ambiguous write.
+pub fn consume_all(mut client: redis.Client, budgets: [Budget]) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if budgets.is_empty() || budgets.len() > 16 { fail .InvalidPolicy }
+    let prepared: Vec<PreparedBudget> = []
+    for budget in budgets {
+        let next = prepare_budget(budget.scope, budget.identity, budget.policy, budget.weight)?
+        for previous in prepared {
+            if previous.key == next.key { fail .InvalidPolicy }
+        }
+        prepared.push(move next)
+    }
+    consume_prepared(mut client, prepared)?
+}
+
+priv fn prepare_budget(scope: str, identity: str, policy: BudgetPolicy, weight: u64) -> PreparedBudget fails { Error } {
+    match policy {
+        .Fixed(fixed) => {
+            if fixed.limit == 0 || fixed.limit > 1_000_000_000 || fixed.window_ms == 0 || fixed.window_ms > 86_400_000 || weight == 0 || weight > fixed.limit {
+                fail .InvalidPolicy
+            }
+            validate_identity(scope, identity)?
+            let key = "blood-rl:v1:${scope.len()}:$scope:${fixed.limit}:${fixed.window_ms}:$identity"
+            PreparedBudget { key, limit: fixed.limit, period_ms: fixed.window_ms, weight, rate: 0, max_ttl: fixed.window_ms }
+        },
+        .Rate(rate) => {
+            validate_rate(rate, weight)?
+            validate_identity(scope, identity)?
+            let key = "blood-rl:v2:rate:${scope.len()}:$scope:${rate.tokens}:${rate.period_ms}:${rate.burst}:$identity"
+            let max_ttl = (rate.burst * rate.period_ms + rate.tokens - 1) / rate.tokens
+            PreparedBudget { key, limit: rate.burst, period_ms: rate.period_ms, weight, rate: rate.tokens, max_ttl }
+        },
+    }
 }
 
 priv fn validate_identity(scope: str, identity: str) fails { Error } {

@@ -20,6 +20,24 @@ pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError 
                 "weighted" => blood_ratelimit.consume_weighted(mut c, args[1], "same", 10, 60_000, 3)?.allowed,
                 "rate" => blood_ratelimit.consume_rate(mut c, args[1], "same", policy, 1)?.allowed,
                 "weighted-rate" => blood_ratelimit.consume_rate(mut c, args[1], "same", policy, 3)?.allowed,
+                "combined" => {
+                    let fixed = blood_ratelimit.Budget {
+                        scope: args[1].clone(), identity: "same", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 3
+                    }
+                    let smooth = blood_ratelimit.Budget {
+                        scope: args[1].clone(), identity: "same", policy: .Rate(blood_ratelimit.RatePolicy { tokens: 1, period_ms: 60_000, burst: 7 }), weight: 3
+                    }
+                    blood_ratelimit.consume_all(mut c, [fixed, smooth])?.allowed
+                },
+                "combined-reverse" => {
+                    let smooth = blood_ratelimit.Budget {
+                        scope: args[1].clone(), identity: "same", policy: .Rate(blood_ratelimit.RatePolicy { tokens: 1, period_ms: 60_000, burst: 7 }), weight: 3
+                    }
+                    let fixed = blood_ratelimit.Budget {
+                        scope: args[1].clone(), identity: "same", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 3
+                    }
+                    blood_ratelimit.consume_all(mut c, [smooth, fixed])?.allowed
+                },
                 _ => return 2,
             }
             latencies.push(std.sys.Clock.now() - start)

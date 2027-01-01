@@ -1,10 +1,10 @@
 # blood-ratelimit (experimental)
 
-Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.2.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
+Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.4.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
 
 ## Packages
 
-- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt) and verified TLS connection construction.
+- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), atomic multi-budget admission, opt-in metrics and verified TLS connection construction.
 - `blood_ratelimit_http` (`pkg/http_adapter`): optional HTTP response adapter backed by Blood's official HTTP package. The core does not depend on HTTP or a native TLS provider.
 
 ## Install from Git
@@ -38,6 +38,30 @@ API excerpts assume a caller-managed `redis.Client`, an explicitly supplied `tls
 
 The weighted and continuous APIs return `QuotaDecision { allowed, remaining, reset_ms, retry_after_ms }`. Reset is **relative**, not a Unix timestamp. For smooth budgets it is time to refill fully; retry time is time until the requested weight fits. Denials do not write or extend expiry. A 0 ms fixed-window denial is possible at the expiry boundary; HTTP rounds Retry-After upward, with minimum 1 second.
 
+### Atomic multi-budget admission
+
+Admit a single request against all applicable budgets in a standalone Redis or Valkey instance (for example: an individual budget and a tenant-wide budget):
+
+```blood
+let budgets = [
+    blood_ratelimit.Budget {
+        scope: "account", identity: opaque_actor,
+        policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 10, window_ms: 60_000 }),
+        weight: 1
+    },
+    blood_ratelimit.Budget {
+        scope: "tenant", identity: opaque_tenant,
+        policy: .Rate(blood_ratelimit.RatePolicy { tokens: 100, period_ms: 1000, burst: 100 }),
+        weight: 1
+    }
+]
+let combined = blood_ratelimit.consume_all(mut client, budgets)?
+```
+
+Supply trusted policies and tenant-scoped identities from your authorization layer. The function accepts 1–16 distinct full storage keys, including a mixture of fixed and continuous policies. It uses the existing single-budget key layout and one EVAL to check every budget before charging any. A normal denial charges none; a malformed state or predictable write ACL denial is rejected before any write. The result is a `CombinedDecision`: `allowed` is the overall outcome, `retry_after_ms` is the maximum of ineligible budgets' retry delays (snapshot advice, not a guarantee under concurrent requests), and `budgets` describes each budget in input order. Per-budget `eligible` means that budget could accept the requested weight; it does **not** mean a debit occurred when the overall request was denied. Remaining/reset represent actual state, not hypothetical charges.
+
+Multi-key admission uses `redis.acl_check_cmd` (Redis 7.0+); this release is tested on standalone Redis 7.4.12 and Valkey 8.1.13. This is atomic with respect to competing admissions on a standalone datastore. Redis Lua scripts do not roll back prior writes on unexpected execution errors. A runtime error, lost response or server failure must be treated as unavailable, not automatically replayed. Partial charging is possible if the server encounters an unexpected write failure; use a dedicated, sufficiently provisioned noeviction datastore and preserve the fail-closed model. Cluster routing, cross-slot requests, multi-primary, failover and durable exactly-once semantics are not supported. Individual and combined calls share the same quotas.
+
 ### Policy and storage semantics
 
 - Fixed windows begin at the first admitted request, preserve the v1 key/counter layout, and automatically expire.
@@ -53,7 +77,11 @@ The weighted and continuous APIs return `QuotaDecision { allowed, remaining, res
 
 ### Optional HTTP adapter
 
-`blood_ratelimit_http.rejection(try consume_weighted(...))` returns an optional early HTTP response: 429 with Retry-After and relative quota headers, or generic 503 on failure. Only `.None` permits the protected handler. `with_quota` attaches safe informational headers and `Cache-Control: no-store`; it does not authenticate requests or choose user IDs. The runnable [loopback HTTP example](examples/http-demo) uses a configured demo identity, not untrusted request headers, and is not a production server.
+`blood_ratelimit_http.rejection(try consume_weighted(...))` returns an optional early HTTP response: 429 with Retry-After and relative quota headers, or generic 503 on failure. Only `.None` permits the protected handler. `with_quota` attaches safe informational headers and `Cache-Control: no-store`; it does not authenticate requests or choose user IDs. `rejection_combined(try consume_all(...))` uses the overall retry delay for 429 or generic 503; it deliberately omits misleading aggregate remaining/reset headers. The runnable [loopback HTTP example](examples/http-demo) uses a configured demo identity, not untrusted request headers, and is not a production server.
+
+### Optional metrics
+
+See [metrics and redacted diagnostics](docs/METRICS.md). The caller can opt into a bounded, identity-free outcome summary; the limiter itself never logs or emits data.
 
 ## Run local verification
 

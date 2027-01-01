@@ -1,0 +1,145 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "combined mixed budgets debit only when every policy admits and preserve individual counters" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let fixed = FixedPolicy { limit: 10, window_ms: 60_000 }
+        let rate = RatePolicy { tokens: 1, period_ms: 60_000, burst: 4 }
+        let fixed_key = "blood-rl:v1:${scope.len()}:$scope:10:60000:actor"
+        let rate_key = "blood-rl:v2:rate:${scope.len()}:$scope:1:60000:4:actor"
+        let budgets = [
+            Budget { scope: scope.clone(), identity: "actor", policy: .Fixed(fixed), weight: 3 },
+            Budget { scope: scope.clone(), identity: "actor", policy: .Rate(rate), weight: 2 },
+        ]
+        let first = consume_all(mut c, budgets)?
+        assert first.allowed && first.retry_after_ms == 0 && first.budgets.len() == 2
+        assert first.budgets[0].eligible && first.budgets[0].remaining == 7
+        assert first.budgets[1].eligible && first.budgets[1].remaining == 2
+        assert consume(mut c, scope, "actor", 10, 60_000)?.remaining == 6
+        assert consume_rate(mut c, scope, "actor", rate, 1)?.remaining == 1
+        let fixed_before = c.get_str(fixed_key)?
+        let rate_before = c.get_str(rate_key)?
+        let ttl_before = c.pttl(fixed_key)?
+        let denied = consume_all(mut c, budgets)?
+        assert !denied.allowed && denied.retry_after_ms > 0
+        assert denied.budgets[0].eligible && denied.budgets[0].remaining == 6
+        assert !denied.budgets[1].eligible && denied.budgets[1].remaining == 1
+        assert denied.retry_after_ms == denied.budgets[1].retry_after_ms
+        assert c.get_str(fixed_key)? == fixed_before && c.get_str(rate_key)? == rate_before
+        assert c.pttl(fixed_key)? <= ttl_before
+        let other = consume_all(mut c, [
+            Budget { scope: scope.clone(), identity: "other-tenant", policy: .Fixed(fixed), weight: 3 },
+            Budget { scope: scope.clone(), identity: "other-tenant", policy: .Rate(rate), weight: 2 },
+        ])?
+        assert other.allowed && other.budgets[0].remaining == 7 && other.budgets[1].remaining == 2
+    }
+}
+
+@tag("integration")
+test "combined denial does not create a missing budget and reports maximum retry" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let a = FixedPolicy { limit: 1, window_ms: 10_000 }
+        let b = FixedPolicy { limit: 1, window_ms: 60_000 }
+        let fresh = FixedPolicy { limit: 5, window_ms: 60_000 }
+        assert consume(mut c, scope, "a", 1, 10_000)?.allowed
+        assert consume(mut c, scope, "b", 1, 60_000)?.allowed
+        let key = "blood-rl:v1:${scope.len()}:$scope:5:60000:fresh"
+        let denial = consume_all(mut c, [
+            Budget { scope: scope.clone(), identity: "fresh", policy: .Fixed(fresh), weight: 1 },
+            Budget { scope: scope.clone(), identity: "a", policy: .Fixed(a), weight: 1 },
+            Budget { scope: scope.clone(), identity: "b", policy: .Fixed(b), weight: 1 },
+        ])?
+        assert !denial.allowed
+        assert denial.budgets[0].eligible && denial.budgets[0].remaining == 5 && denial.budgets[0].reset_ms == 0
+        assert !denial.budgets[1].eligible && !denial.budgets[2].eligible
+        assert denial.retry_after_ms == denial.budgets[2].retry_after_ms
+        assert c.pttl(key)? == -2
+    }
+}
+
+@tag("integration")
+test "combined invalid duplicate and malformed late state cannot charge earlier keys" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let fixed = FixedPolicy { limit: 10, window_ms: 60_000 }
+        let rate = RatePolicy { tokens: 1, period_ms: 60_000, burst: 4 }
+        let key = "blood-rl:v1:${scope.len()}:$scope:10:60000:actor"
+        let bad = "blood-rl:v2:rate:${scope.len()}:$scope:1:60000:4:bad"
+        assert consume(mut c, scope, "actor", 10, 60_000)?.allowed
+        let before = c.get_str(key)?
+        let time_before = c.pttl(key)?
+        let duplicate = try consume_all(mut c, [
+            Budget { scope: scope.clone(), identity: "actor", policy: .Fixed(fixed), weight: 1 },
+            Budget { scope: scope.clone(), identity: "actor", policy: .Fixed(fixed), weight: 2 },
+        ])
+        match duplicate {
+            .Err(Error.InvalidPolicy) => (),
+            _ => assert false,
+        }
+        c.set_ex(bad, "bad-state", 60)?
+        let malformed = try consume_all(mut c, [
+            Budget { scope: scope.clone(), identity: "actor", policy: .Fixed(fixed), weight: 1 },
+            Budget { scope: scope.clone(), identity: "bad", policy: .Rate(rate), weight: 1 },
+        ])
+        match malformed {
+            .Err(Error.InvalidState) => (),
+            _ => assert false,
+        }
+        assert c.get_str(key)? == before && c.pttl(key)? <= time_before
+        assert c.get_str(bad)? == .Some("bad-state")
+        let empty = try consume_all(mut c, [])
+        assert empty.is_err()
+        let too_many: Vec<Budget> = []
+        for i in 0..17 {
+            too_many.push(Budget { scope: scope.clone(), identity: "$i", policy: .Fixed(fixed), weight: 1 })
+        }
+        assert (try consume_all(mut c, too_many)).is_err()
+    }
+}
+
+@tag("integration")
+test "combined ACL preflight avoids partial writes when a later command is forbidden" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let user = "test-$scope"
+        let first = "blood-rl:v1:${scope.len()}:$scope:10:60000:actor"
+        let second = "blood-rl:v1:${scope.len()}:$scope:10:60000:readonly"
+        control.set_ex(second, "1", 60)?
+        let _ = control.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "+eval", "+get", "+pttl", "+set", "%RW~$first", "%RW~$second"])?
+        let _ = c.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
+        let policy = FixedPolicy { limit: 10, window_ms: 60_000 }
+        // Demonstrate both permissions independently through the public API.
+        assert consume(mut c, scope, "actor", 10, 60_000)?.allowed
+        assert control.get_str(first)? == .Some("1")
+        let _ = control.del(first)?
+        assert control.pttl(first)? == -2
+        assert (try consume(mut c, scope, "readonly", 10, 60_000)) == .Err(Error.Unavailable)
+        assert control.get_str(second)? == .Some("1")
+        let denied = try consume_all(mut c, [
+            Budget { scope: scope.clone(), identity: "actor", policy: .Fixed(policy), weight: 1 },
+            Budget { scope: scope.clone(), identity: "readonly", policy: .Fixed(policy), weight: 1 },
+        ])
+        match denied {
+            .Err(Error.Unavailable) => (),
+            _ => assert false,
+        }
+        assert control.pttl(first)? == -2 && control.get_str(second)? == .Some("1") && control.pttl(second)? > 0
+        let _ = control.cmd_strs(["ACL", "DELUSER", user])?
+    }
+}

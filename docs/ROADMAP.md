@@ -4,12 +4,12 @@ The project focuses on distributed budgets, not a new general-purpose Redis clie
 
 | Milestone | Scope | Acceptance |
 |---|---|---|
-| 0.0.1 | Native Blood fixed-window API, real standalone Redis, typed fail-closed results, TTLs | Native integration tests; separate-process concurrent requests; no silent fallback |
-| 0.1.0 | Supported TLS backend, Valkey parity, repeatable CI, HTTP adapter and release packaging | Certificate and hostname rejection tests, 429/503 and Retry-After tests, real Redis/Valkey matrix, reproducible benchmark |
-| 0.2.0 | Weighted requests and GCRA/token bucket | Property tests for bounds and integer arithmetic plus contention and expiry; compare latency/cost |
-| 0.3.0 | Atomically combine applicable budgets | All-or-nothing quota debit, tenant isolation, explicit cluster slot constraints |
-| 0.4.0 | Optional metrics and redacted diagnostics | No raw actor identifiers, bounded metrics cardinality, resource profiling |
-| 1.0 | Stable public API when Blood and the library are ready | Compatibility and failure-mode review; no promises based on pre-alpha compiler ownership checking |
+| 0.0.1 (done) | Native Blood fixed-window API, real standalone Redis, typed fail-closed results, TTLs | Native integration tests; separate-process concurrent requests; no silent fallback |
+| 0.1.0 (done) | Supported TLS backend, Valkey parity, repeatable CI, HTTP adapter and release packaging | Certificate and hostname rejection tests, 429/503 and Retry-After tests, real Redis/Valkey matrix, reproducible benchmark |
+| 0.2.0 (merged) | Weighted requests and GCRA/token bucket | Property tests for bounds and integer arithmetic plus contention and expiry; compare latency/cost |
+| 0.3.0 (implemented) | Atomically combine applicable budgets | All-or-nothing quota debit, tenant isolation, explicit cluster slot constraints |
+| 0.4.0 (implemented) | Optional metrics and redacted diagnostics | No raw actor identifiers, bounded metrics cardinality, resource profiling |
+| 1.0 (not ready) | Stable public API when Blood and the library are ready | Compatibility and failure-mode review; no promises based on pre-alpha compiler ownership checking |
 
 Do not add distributed locks, idempotency middleware, queueing, dashboards or a framework as part of the initial scope. Reassess later only if concrete users need them.
 
@@ -26,4 +26,6 @@ Do not add distributed locks, idempotency middleware, queueing, dashboards or a 
 
 - The v0.1.0 prerequisites (verified-TLS constructor and integration fixtures, HTTP adapter and real socket demo, unprivileged Redis/Valkey CI) are included in the v0.2.0 development branch.
 - Weighted fixed-window updates retain the v0.0.1 key/counter contract. The continuous budget implements the equivalent GCRA/token-bucket transition with exact bounded virtual-debt units and Redis time; no second copy of the algorithm.
-- v0.3.0 remains multi-budget atomic admission. Do not imply that independently consuming multiple policies is atomic.
+- v0.3.0 now admits up to 16 distinct existing fixed-window or rate budgets in one standalone Redis/Valkey Lua transition. Normal denial never consumes any budget. Do not imply independently consuming multiple policies is atomic, or that Redis rolls back unexpected script write errors.
+- v0.4.0 adds optional caller-owned counters and redacted outcome labels, an HTTP combined-admission adapter, and a reliable TLS fixture build graph. The first experimental feature roadmap is implemented; publication remains a separate decision.
+- Stable 1.0 is deliberately gated on upstream Blood maturity and a supported deployment/upgrade policy. Current tests do not promise Redis Cluster, failover, eviction safety, or production-grade behavior.
