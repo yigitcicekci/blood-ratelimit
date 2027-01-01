@@ -1,0 +1,131 @@
+namespace blood_ratelimit
+
+/// Additional dynamic policy family. Existing DynamicPolicy remains fixed-only.
+@derive(Copy, Eq, Show)
+pub enum ExtendedPolicy {
+    Rate(RatePolicy),
+    Sliding(SlidingPolicy),
+}
+
+@derive(Copy, Eq, Show)
+pub struct DynamicExtendedPolicy {
+    pub revision: u64,
+    pub policy: ExtendedPolicy,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExtendedPolicyUpdate {
+    Applied(DynamicExtendedPolicy),
+    Conflict,
+}
+
+@derive(Eq, Show)
+pub struct DynamicExtendedDecision {
+    pub policy: DynamicExtendedPolicy,
+    pub quota: QuotaDecision,
+}
+
+@derive(Eq, Show)
+pub struct DynamicExtendedInspection {
+    pub policy: DynamicExtendedPolicy,
+    pub quota: BudgetDecision,
+}
+
+@derive(Copy, Eq)
+priv struct ExtendedFields {
+    kind: u64,
+    limit: u64,
+    period: u64,
+    rate: u64,
+}
+
+/// Authorized CAS creation/update. Rate tokens/period and sliding window are
+/// immutable. Only burst/limit may change; preserve existing actor debt.
+pub fn configure_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, expected_revision: u64, policy: ExtendedPolicy) -> ExtendedPolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if expected_revision > 1_000_000_000 { fail .InvalidPolicy }
+    let fields = extended_fields(policy)?
+    let key = extended_policy_key(scope, policy_id)?
+    configure_extended_key(mut client, move key, expected_revision, fields)?
+}
+
+pub fn get_dynamic_extended_policy(mut client: redis.Client, scope: str, policy_id: str) -> DynamicExtendedPolicy needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let key = extended_policy_key(scope, policy_id)?
+    get_extended_key(mut client, move key)?
+}
+
+/// Exact active revision is returned with the atomic admission result.
+pub fn consume_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicExtendedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if weight == 0 || weight > 1_000_000 { fail .InvalidPolicy }
+    let policy_key = extended_policy_key(scope, policy_id)?
+    let counter_key = extended_counter_key(scope, policy_id, identity)?
+    let result = extended_quota(mut client, move policy_key, move counter_key, weight, true)?
+    DynamicExtendedDecision {
+        policy: result.policy,
+        quota: QuotaDecision {
+            allowed: result.quota.eligible, remaining: result.quota.remaining,
+            reset_ms: result.quota.reset_ms, retry_after_ms: result.quota.retry_after_ms,
+        },
+    }
+}
+
+/// Read-only snapshot; never an effective reservation.
+pub fn peek_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicExtendedInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if weight == 0 || weight > 1_000_000 { fail .InvalidPolicy }
+    let policy_key = extended_policy_key(scope, policy_id)?
+    let counter_key = extended_counter_key(scope, policy_id, identity)?
+    extended_quota(mut client, move policy_key, move counter_key, weight, false)?
+}
+
+/// Revision-guarded, exact actor reset only; policy and other actors unchanged.
+pub fn reset_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, expected_revision: u64) -> DynamicReset needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if expected_revision == 0 || expected_revision > 1_000_000_000 { fail .InvalidPolicy }
+    let policy_key = extended_policy_key(scope, policy_id)?
+    let counter_key = extended_counter_key(scope, policy_id, identity)?
+    reset_extended_key(mut client, move policy_key, move counter_key, expected_revision)?
+}
+
+/// Validate exact v7 policy and actor keys share one Redis Cluster slot.
+/// The caller must route to a trusted primary for that slot.
+pub fn cluster_slot_dynamic_extended(scope: str, policy_id: str, identity: str) -> u16 fails { Error } {
+    let policy = extended_policy_key(scope, policy_id)?
+    let counter = extended_counter_key(scope, policy_id, identity)?
+    let slot = redis_key_slot(policy)
+    if redis_key_slot(counter) != slot { fail .InvalidPolicy }
+    slot
+}
+
+priv fn extended_policy_key(scope: str, policy_id: str) -> str fails { Error } {
+    validate_identity(scope, policy_id)?
+    "blood-rl:v7:policy:${scope.len()}:$scope:$policy_id"
+}
+
+priv fn extended_counter_key(scope: str, policy_id: str, identity: str) -> str fails { Error } {
+    validate_identity(scope, policy_id)?
+    validate_identity(scope, identity)?
+    "blood-rl:v7:quota:${scope.len()}:$scope:${policy_id.len()}:$policy_id:$identity"
+}
+
+priv fn extended_fields(policy: ExtendedPolicy) -> ExtendedFields fails { Error } {
+    match policy {
+        .Rate(rate) => {
+            validate_rate(rate, 1)?
+            ExtendedFields { kind: 1, limit: rate.burst, period: rate.period_ms, rate: rate.tokens }
+        },
+        .Sliding(sliding) => {
+            if sliding.limit == 0 || sliding.limit > 1_000_000 || sliding.window_ms == 0 || sliding.window_ms > 43_200_000 {
+                fail .InvalidPolicy
+            }
+            ExtendedFields { kind: 2, limit: sliding.limit, period: sliding.window_ms, rate: 0 }
+        },
+    }
+}
+
+test "extended dynamic keys are distinct, length framed and cluster tagged" {
+    assert extended_policy_key("a:b", "c")? != extended_policy_key("a", "b:c")?
+    assert extended_counter_key("tenant", "a:b", "c")? != extended_counter_key("tenant", "a", "b:c")?
+    assert extended_counter_key("tenant-a", "policy", "actor")? != extended_counter_key("tenant-b", "policy", "actor")?
+    assert extended_policy_key("tenant", "policy")? != dynamic_policy_key("tenant", "policy")?
+    assert extended_counter_key("tenant", "policy", "actor")? != dynamic_counter_key("tenant", "policy", "actor")?
+    assert cluster_slot_dynamic_extended("{tenant}:api", "policy", "actor")? == 14419
+    assert (try cluster_slot_dynamic_extended("", "policy", "actor")) == .Err(Error.InvalidIdentity)
+}
