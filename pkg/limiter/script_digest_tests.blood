@@ -1,0 +1,16 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "limiter script digest matches real Redis SCRIPT LOAD" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let digest = c.cmd_strs(["SCRIPT", "LOAD", CONSUME_ALL])?
+        let .Bulk(value) = digest else {
+            assert false
+            return
+        }
+        assert value == std.bytes.of_str(CONSUME_ALL_SHA)
+    }
+}

@@ -1,0 +1,90 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "script runner cache miss then cache hit execute exactly once" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        // Unique comment ensures a cold cache without global SCRIPT FLUSH.
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = "test-script-$scope"
+        let script = "-- $scope\nreturn redis.call('INCR',KEYS[1])"
+        let sha = std.enc.hex_str(std.crypto.sha1(script))
+        let .Array(before) = control.cmd_strs(["SCRIPT", "EXISTS", sha.clone()])? else {
+            assert false
+            return
+        }
+        assert before.len() == 1 && before[0] is .Int(0)
+        let first = run_script(mut c, script, sha, [key.clone()], [], false)?
+        assert first is .Int(1)
+        assert control.get_str(key)? == .Some("1")
+        let .Array(after) = control.cmd_strs(["SCRIPT", "EXISTS", sha.clone()])? else {
+            assert false
+            return
+        }
+        assert after.len() == 1 && after[0] is .Int(1)
+        let second = run_script(mut c, script, sha, [key.clone()], [], false)?
+        assert second is .Int(2)
+        assert control.get_str(key)? == .Some("2")
+        let _ = control.del(key)?
+    }
+}
+
+@tag("integration")
+test "script runner read only cache miss and cached hit cannot write" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = "test-read-only-$scope"
+        let read = "-- $scope\nreturn redis.call('GET',KEYS[1])"
+        let read_sha = std.enc.hex_str(std.crypto.sha1(read))
+        let write = "-- $scope\nreturn redis.call('INCR',KEYS[1])"
+        let write_sha = std.enc.hex_str(std.crypto.sha1(write))
+        c.set(key, "7")?
+        let first = run_script(mut c, read, read_sha, [key.clone()], [], true)?
+        assert first.into_str()? == "7"
+        let hit = run_script(mut c, read, read_sha, [key.clone()], [], true)?
+        assert hit.into_str()? == "7"
+        // Before loading the write script, read-only fallback must reject it.
+        assert (try run_script(mut c, write, write_sha, [key.clone()], [], true)).is_err()
+        assert c.get_str(key)? == .Some("7")
+        let loaded = c.cmd_strs(["SCRIPT", "LOAD", write.clone()])?
+        assert loaded.into_str()? == write_sha
+        // After loading, EVALSHA_RO must also reject it.
+        assert (try run_script(mut c, write, write_sha, [key.clone()], [], true)).is_err()
+        assert c.get_str(key)? == .Some("7")
+        let _ = c.del(key)?
+    }
+}
+
+@tag("integration")
+test "script runner rejects NOPERM without falling back to allowed EVAL" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let user = "script-test-$scope"
+        let key = "script-test-$scope"
+        let script = "-- $scope\nreturn redis.call('INCR',KEYS[1])"
+        let sha = std.enc.hex_str(std.crypto.sha1(script))
+        let _ = control.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "+eval", "+incr", "~$key"] )?
+        let _ = c.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
+        assert (try run_script(mut c, script, sha, [key.clone()], [], false)).is_err()
+        assert control.get_str(key)?.is_none()
+        // Direct EVAL permission is intentionally present; retrying on NOPERM
+        // would have committed a mutation and bypassed the configured ACL.
+        let permission = c.eval(script, [key.clone()], [])?
+        assert permission is .Int(1)
+        assert control.get_str(key)? == .Some("1")
+        let _ = control.del(key)?
+        let _ = control.cmd_strs(["ACL", "DELUSER", user])?
+    }
+}

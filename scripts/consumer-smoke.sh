@@ -32,6 +32,11 @@ test "import remote core policy and public decision" {
     let fixed = blood_ratelimit.FixedPolicy { limit: 10, window_ms: 1000 }
     let budget = blood_ratelimit.Budget { scope: "api", identity: "opaque", policy: .Fixed(fixed), weight: 1 }
     assert budget.weight == 1
+    let sliding = blood_ratelimit.SlidingPolicy { limit: 10, window_ms: 1000 }
+    let sliding_budget = blood_ratelimit.Budget { scope: "api", identity: "opaque", policy: .Sliding(sliding), weight: 2 }
+    assert sliding_budget.weight == 2
+    let inspection = blood_ratelimit.Inspection { eligible: true, retry_after_ms: 0, budgets: [blood_ratelimit.BudgetDecision { eligible: true, remaining: 10, reset_ms: 0, retry_after_ms: 0 }].to_vec() }
+    assert inspection.eligible && inspection.budgets[0].remaining == 10
     let metrics = blood_ratelimit.Metrics.new()
     let outcome = blood_ratelimit.MetricOutcome.from_quota(.Ok(result))
     metrics.record(outcome)

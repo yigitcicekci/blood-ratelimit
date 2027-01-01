@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--binary", required=True)
     parser.add_argument("--redis-cli", required=True)
     parser.add_argument("--url", default="redis://127.0.0.1:16379/0")
+    parser.add_argument("--redis-pid", type=int, required=True, help="owned disposable server PID; SCRIPT FLUSH will run")
     args = parser.parse_args()
     url = urlsplit(args.url)
     if url.scheme != "redis" or url.hostname not in {"127.0.0.1", "localhost"} or url.username or url.password or url.path not in {"", "/0"}:
@@ -24,14 +25,65 @@ def main():
     binary = os.path.abspath(args.binary)
     cli = [args.redis_cli, "-h", url.hostname, "-p", str(url.port or 6379)]
 
-    def eval_calls():
-        info = subprocess.check_output(cli + ["INFO", "commandstats"], text=True)
-        for line in info.splitlines():
-            if line.startswith("cmdstat_eval:"):
-                return int(line.split("calls=", 1)[1].split(",", 1)[0])
-        return 0
-    for mode in ("fixed", "weighted", "rate", "weighted-rate", "combined", "combined-reverse"):
+    def redis(*command):
+        return subprocess.check_output(cli + list(command), text=True).strip()
+
+    info = redis("INFO", "server")
+    if f"process_id:{args.redis_pid}" not in info.splitlines():
+        raise RuntimeError("Refusing to flush script cache: fixture PID mismatch")
+
+    def script_calls(field="calls"):
+        info = redis("INFO", "commandstats")
+        counters = {}
+        for cmd in ("eval", "evalsha", "eval_ro", "evalsha_ro"):
+            stats = next((line for line in info.splitlines() if line.startswith(f"cmdstat_{cmd}:")), "")
+            counters[cmd] = int(dict(part.split("=", 1) for part in stats.split(":", 1)[1].split(","))[field]) if stats else 0
+        return counters
+
+    def delta(before, after):
+        return {cmd: after[cmd] - before[cmd] for cmd in before}
+
+    def fast_probe(scope, mode):
+        proc = subprocess.run([binary, args.url, scope, mode], capture_output=True, text=True, timeout=15, check=True)
+        return json.loads(proc.stdout)["allowed"]
+
+    # A fresh cache produces an explicit NOSCRIPT and a single safe fallback;
+    # a warm cache uses only EVALSHA. Native probe performs five calls.
+    for mode, sha_cmd, fallback in (("fixed", "evalsha", "eval"), ("peek", "evalsha_ro", "eval_ro")):
+        scope = uuid.uuid4().hex
+        key = f"blood-rl:v1:{len(scope)}:{scope}:10:60000:same"
+        if redis("SCRIPT", "FLUSH", "SYNC") != "OK":
+            raise RuntimeError("Disposable script cache flush failed")
+        before = script_calls()
+        failed_before = script_calls("failed_calls")
+        if fast_probe(scope, mode) != 5:
+            raise RuntimeError(f"Unexpected native probe outcome: {mode}")
+        cold = delta(before, script_calls())
+        cold_failed = delta(failed_before, script_calls("failed_calls"))
+        if cold[sha_cmd] != 5 or cold[fallback] != 1 or sum(cold.values()) != 6 or cold_failed[sha_cmd] != 1 or sum(cold_failed.values()) != 1:
+            raise RuntimeError(f"Unexpected cache miss path {mode}: {cold}")
+        if mode == "fixed":
+            if redis("GET", key) != "5": raise RuntimeError("Cold fallback did not charge exactly once per call")
+        else:
+            if redis("EXISTS", key) != "0": raise RuntimeError("Read-only inspection created state")
+        before = script_calls()
+        failed_before = script_calls("failed_calls")
+        if fast_probe(scope, mode) != 5:
+            raise RuntimeError(f"Unexpected native probe outcome: {mode}")
+        warm = delta(before, script_calls())
+        warm_failed = delta(failed_before, script_calls("failed_calls"))
+        if warm[sha_cmd] != 5 or sum(warm.values()) != 5 or sum(warm_failed.values()) != 0:
+            raise RuntimeError(f"Unexpected cache hit path {mode}: {warm}")
+        if mode == "fixed":
+            if redis("GET", key) != "10": raise RuntimeError("Warm execution did not charge exactly once per call")
+        else:
+            if redis("EXISTS", key) != "0": raise RuntimeError("Read-only inspection created state")
+        print(f"Script cache {mode}: cold={cold}, failed={cold_failed}; warm={warm}, failed={warm_failed}; actual stored state verified")
+
+    for mode in ("fixed", "weighted", "rate", "weighted-rate", "combined", "combined-reverse", "sliding", "weighted-sliding", "peek"):
         combined = mode.startswith("combined")
+        sliding = "sliding" in mode
+        peek = mode == "peek"
         weight = 3 if "weighted" in mode or combined else 1
         expected = (7 if combined else 10) // weight
         for workers in (20, 100):
@@ -49,7 +101,7 @@ def main():
                     raise RuntimeError("Invalid native worker result")
                 return admitted, (time.perf_counter() - start) * 1000, latencies
 
-            calls_before = eval_calls()
+            calls_before = script_calls()
             trial_start = time.perf_counter()
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 result = list(pool.map(run, range(workers)))
@@ -63,14 +115,17 @@ def main():
                     raise RuntimeError(f"Atomic debit mismatch: fixed={fixed_count}, expected={expected * weight}")
             elif "rate" in mode:
                 key = f"blood-rl:v2:rate:{len(scope)}:{scope}:1:60000:10:same"
+            elif sliding:
+                key = f"blood-rl:v3:sliding:{len(scope)}:{scope}:10:3600000:same"
             else:
                 key = f"blood-rl:v1:{len(scope)}:{scope}:10:60000:same"
             counter = subprocess.check_output(cli + ["GET", key], text=True).strip()
-            calls = eval_calls() - calls_before
-            if calls != workers * 5:
-                raise RuntimeError(f"Expected one EVAL per request, got {calls}")
-            memory = int(subprocess.check_output(cli + ["MEMORY", "USAGE", key], text=True).strip())
-            if accepted != expected or trial_s >= 60:
+            calls = delta(calls_before, script_calls())
+            sha_cmd = "evalsha_ro" if peek else "evalsha"
+            if calls[sha_cmd] != workers * 5 or sum(calls.values()) != workers * 5:
+                raise RuntimeError(f"Expected one warm {sha_cmd} per call, got {calls}")
+            memory = 0 if peek else int(redis("MEMORY", "USAGE", key))
+            if (accepted != (workers * 5 if peek else expected)) or trial_s >= 60:
                 raise RuntimeError(f"Quota invariant violated: mode={mode}, accepted={accepted}, counter={counter}")
             if combined:
                 memory += int(subprocess.check_output(cli + ["MEMORY", "USAGE", fixed_key], text=True).strip())
@@ -80,6 +135,14 @@ def main():
                 # milliseconds (rate=1 debt unit per ms), plus an allowance for timer sampling.
                 if not (expected * weight * 60_000 - int(trial_s * 1000) - 10 <= debt <= expected * weight * 60_000 and stamp > 0):
                     raise RuntimeError(f"Unexpected stored virtual debt: {counter}")
+            elif sliding:
+                stamp, previous, current = map(int, counter.split(":"))
+                if stamp <= 0 or previous + current != expected * weight:
+                    raise RuntimeError(f"Unexpected stored sliding counter: {counter}")
+            elif peek:
+                if redis("EXISTS", key) != "0":
+                    raise RuntimeError("Read-only inspection created quota state")
+                counter = "absent"
             elif counter != str(expected * weight):
                 raise RuntimeError(f"Unexpected stored counter: {counter}")
             if combined:
@@ -88,7 +151,7 @@ def main():
             request_ms = sorted(n / 1_000_000 for r in result for n in r[2])
             def percentile(p):
                 return request_ms[math.ceil(p * len(request_ms)) - 1]
-            print(f"mode={mode}, processes={workers}, requests={workers*5}, admitted={accepted}, denied={workers*5-accepted}, Redis state={counter}, EVAL calls={calls}, key bytes={memory}, request-p50={percentile(.50):.3f} ms, request-p95={percentile(.95):.3f} ms, request-p99={percentile(.99):.3f} ms, process-p50={statistics.median(elapsed):.2f} ms, process-p95={elapsed[int(.95*(len(elapsed)-1))]:.2f} ms")
+            print(f"mode={mode}, processes={workers}, requests={workers*5}, eligible/admitted={accepted}, denied={workers*5-accepted}, Redis state={counter}, script calls={calls}, key bytes={memory}, request-p50={percentile(.50):.3f} ms, request-p95={percentile(.95):.3f} ms, request-p99={percentile(.99):.3f} ms, process-p50={statistics.median(elapsed):.2f} ms, process-p95={elapsed[int(.95*(len(elapsed)-1))]:.2f} ms")
 
 
 if __name__ == "__main__":

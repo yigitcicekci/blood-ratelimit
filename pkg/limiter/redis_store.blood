@@ -4,12 +4,13 @@ namespace blood_ratelimit
 /// without interleaved commands. Normal quota denials and malformed states do not
 /// mutate any budget; Redis does not roll back unexpected runtime write errors.
 priv const CONSUME_ALL: str = """
+local commit = ARGV[1] == '1'
 local states = {}
 local all_allowed = 1
 local max_retry = 0
 local now
 for i = 1, #KEYS do
-  local offset = (i - 1) * 4
+  local offset = 1 + (i - 1) * 4
   local limit = tonumber(ARGV[offset + 1])
   local period = tonumber(ARGV[offset + 2])
   local weight = tonumber(ARGV[offset + 3])
@@ -17,6 +18,12 @@ for i = 1, #KEYS do
   local key = KEYS[i]
   local value = redis.call('GET', key)
   local state = {}
+  -- One Redis millisecond snapshot for all time-based budgets.
+  if rate ~= 0 and not now then
+    local t = redis.call('TIME')
+    now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+    if now < 0 or now > 9007199254740991 then return {-1} end
+  end
   if rate == 0 then
     local count = 0
     local ttl = 0
@@ -38,13 +45,8 @@ for i = 1, #KEYS do
     else
       state.command = {'SET', key, ARGV[offset + 3], 'PX', period}
     end
-  else
-    -- Debt in token-period units; one Redis TIME snapshot for all rate budgets.
-    if not now then
-      local t = redis.call('TIME')
-      now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
-      if now < 0 or now > 9007199254740991 then return {-1} end
-    end
+  elseif rate > 0 then
+    -- Debt in token-period units.
     local capacity = limit * period
     local charge = weight * period
     local max_ttl = math.ceil(capacity / rate)
@@ -76,6 +78,63 @@ for i = 1, #KEYS do
     state.after_remaining = math.floor((capacity - debt - charge) / period)
     state.after_reset = math.ceil((debt + charge) / rate)
     state.command = {'SET', key, string.format('%.0f:%.0f', debt + charge, now), 'PX', state.after_reset}
+  else
+    -- Approximate sliding count: current count plus the fraction of the
+    -- preceding epoch-aligned bucket still inside the trailing window.
+    -- All admission arithmetic uses integer token-millisecond units.
+    local bucket = math.floor(now / period)
+    local offset_ms = now - bucket * period
+    local left = period - offset_ms
+    local capacity = limit * period
+    local charge = weight * period
+    local previous = 0
+    local current = 0
+    if value then
+      local saved_time, saved_previous, saved_current = string.match(value, '^(%d+):(%d+):(%d+)$')
+      if not saved_time or not saved_previous or not saved_current then return {-1} end
+      local last = tonumber(saved_time)
+      previous = tonumber(saved_previous)
+      current = tonumber(saved_current)
+      local ttl = redis.call('PTTL', key)
+      if not last or not previous or not current or last < 0 or last > now or
+          previous < 0 or previous > limit or current < 1 or current > limit or
+          string.format('%.0f', last) ~= saved_time or string.format('%.0f', previous) ~= saved_previous or
+          string.format('%.0f', current) ~= saved_current or ttl < 0 or ttl > 2 * period then
+        return {-1}
+      end
+      local stored_bucket = math.floor(last / period)
+      local stored_offset = last - stored_bucket * period
+      -- A previously admitted state must fit the capacity at its own timestamp.
+      if current * period + previous * (period - stored_offset) > capacity then return {-1} end
+      local expected_ttl = math.max(0, 2 * period - (now - stored_bucket * period))
+      if math.abs(ttl - expected_ttl) > 1 then return {-1} end
+      if bucket == stored_bucket + 1 then
+        previous = current
+        current = 0
+      elseif bucket > stored_bucket + 1 then
+        previous = 0
+        current = 0
+      end
+    end
+    local debt = current * period + previous * left
+    state.eligible = charge <= capacity - debt
+    state.remaining = math.floor((capacity - debt) / period)
+    state.reset = current > 0 and (period + left) or (previous > 0 and left or 0)
+    state.retry = 0
+    if not state.eligible then
+      local needed = debt + charge - capacity
+      if previous > 0 and needed <= previous * left then
+        state.retry = math.ceil(needed / previous)
+      else
+        -- After the boundary, current becomes the previous bucket and decays.
+        -- The branch is reached only when current > 0, since a charge fits
+        -- an empty window and any previous-only debt would decay by the boundary.
+        state.retry = left + math.ceil((current * period + charge - capacity) / current)
+      end
+    end
+    state.after_remaining = math.floor((capacity - debt - charge) / period)
+    state.after_reset = period + left
+    state.command = {'SET', key, string.format('%.0f:%.0f:%.0f', now, previous, current + weight), 'PX', state.after_reset}
   end
   if not state.eligible then
     all_allowed = 0
@@ -83,7 +142,7 @@ for i = 1, #KEYS do
   end
   states[i] = state
 end
-if all_allowed == 1 then
+if commit and all_allowed == 1 then
   -- Avoid partial debits due to a later key/command ACL rejection. Single-budget
   -- calls use their original command permissions and incur no ACL probe.
   if #KEYS > 1 then
@@ -100,34 +159,37 @@ end
 local result = {all_allowed, max_retry}
 for _, state in ipairs(states) do
   result[#result + 1] = state.eligible and 1 or 0
-  result[#result + 1] = all_allowed == 1 and state.after_remaining or state.remaining
-  result[#result + 1] = all_allowed == 1 and state.after_reset or state.reset
+  result[#result + 1] = commit and all_allowed == 1 and state.after_remaining or state.remaining
+  result[#result + 1] = commit and all_allowed == 1 and state.after_reset or state.reset
   result[#result + 1] = state.retry
 end
 return result
 """
 
+// Redis script cache address. Covered by the digest and real SCRIPT LOAD tests.
+priv const CONSUME_ALL_SHA: str = "12ac86251441bcf6fdd9cca2837822ee3a219c3d"
+
 priv fn consume_one(mut client: redis.Client, move prepared: PreparedBudget) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
-    let result = consume_prepared(mut client, [prepared])?
+    let result = consume_prepared(mut client, [prepared], true)?
     let decision = result.budgets[0]
     QuotaDecision { allowed: result.allowed, remaining: decision.remaining, reset_ms: decision.reset_ms, retry_after_ms: result.retry_after_ms }
 }
 
-priv fn consume_prepared(mut client: redis.Client, budgets: [PreparedBudget]) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+priv fn consume_prepared(mut client: redis.Client, budgets: [PreparedBudget], commit: bool) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let keys: Vec<str> = []
-    let args: Vec<str> = []
+    let args: Vec<str> = [if commit { "1" } else { "0" }]
     for budget in budgets {
         keys.push(budget.key.clone())
         args.push("${budget.limit}")
         args.push("${budget.period_ms}")
         args.push("${budget.weight}")
-        args.push("${budget.rate}")
+        args.push(if budget.sliding { "-1" } else { "${budget.rate}" })
     }
-    let reply = client.eval(CONSUME_ALL, keys, args) catch { _ => fail .Unavailable }
-    parse_reply(reply, budgets)?
+    let reply = run_script(mut client, CONSUME_ALL, CONSUME_ALL_SHA, keys, args, !commit)?
+    parse_reply(reply, budgets, commit)?
 }
 
-priv fn parse_reply(reply: redis.Value, budgets: [PreparedBudget]) -> CombinedDecision fails { Error } {
+priv fn parse_reply(reply: redis.Value, budgets: [PreparedBudget], commit: bool) -> CombinedDecision fails { Error } {
     let .Array(values) = reply else { fail .InvalidState }
     if budgets.is_empty() || values.len() != 2 + 4 * budgets.len() { fail .InvalidState }
     let .Int(allowed) = values[0] else { fail .InvalidState }
@@ -148,17 +210,18 @@ priv fn parse_reply(reply: redis.Value, budgets: [PreparedBudget]) -> CombinedDe
         let reset = reset_ms.to_u64()
         let delay = retry_ms.to_u64()
         if reset > budget.max_ttl || rem > budget.limit || delay > reset { fail .InvalidState }
-        if budget.rate > 0 && ((reset == 0) != (rem == budget.limit)) { fail .InvalidState }
-        if budget.rate == 0 && rem == budget.limit && reset != 0 { fail .InvalidState }
+        let fixed = budget.rate == 0 && !budget.sliding
+        if !fixed && ((reset == 0) != (rem == budget.limit)) { fail .InvalidState }
+        if fixed && rem == budget.limit && reset != 0 { fail .InvalidState }
         if eligible == 1 {
             if delay != 0 { fail .InvalidState }
-            if allowed == 1 {
-                if rem > budget.limit - budget.weight || (budget.rate > 0 && reset == 0) { fail .InvalidState }
+            if commit && allowed == 1 {
+                if rem > budget.limit - budget.weight || (!fixed && reset == 0) { fail .InvalidState }
             } else {
                 if rem < budget.weight { fail .InvalidState }
             }
         } else {
-            if rem >= budget.weight || (budget.rate > 0 && delay == 0) || (budget.rate == 0 && delay != reset) { fail .InvalidState }
+            if rem >= budget.weight || (!fixed && delay == 0) || (fixed && delay != reset) { fail .InvalidState }
             all_eligible = false
         }
         if delay > max_retry { max_retry = delay }
@@ -172,14 +235,14 @@ test "repository rejects malformed and inconsistent combined replies" {
     let budget = prepare_budget("scope", "actor", .Fixed(FixedPolicy { limit: 10, window_ms: 1000 }), 3)?
     let budgets = [budget]
     let bad: redis.Value = .Array([.Int(-1)])
-    assert (try parse_reply(bad, budgets)).is_err()
+    assert (try parse_reply(bad, budgets, true)).is_err()
     let bogus: redis.Value = .Array([.Int(0), .Int(500), .Int(0), .Int(3), .Int(500), .Int(500)])
-    assert (try parse_reply(bogus, budgets)).is_err()
+    assert (try parse_reply(bogus, budgets, true)).is_err()
     let accept: redis.Value = .Array([.Int(1), .Int(0), .Int(1), .Int(7), .Int(1000), .Int(0)])
-    let decision = parse_reply(accept, budgets)?
+    let decision = parse_reply(accept, budgets, true)?
     assert decision.allowed && decision.budgets[0].remaining == 7
     let deny: redis.Value = .Array([.Int(0), .Int(500), .Int(0), .Int(2), .Int(500), .Int(500)])
-    let denied = parse_reply(deny, budgets)?
+    let denied = parse_reply(deny, budgets, true)?
     assert !denied.allowed && denied.retry_after_ms == 500 && denied.budgets[0].remaining == 2
 }
 
@@ -188,17 +251,22 @@ test "combined decoder enforces fixed and smooth retry and reset invariants" {
     let fixed = prepare_budget("scope", "actor", .Fixed(FixedPolicy { limit: 10, window_ms: 1000 }), 3)?
     let fixed_budgets = [fixed]
     let bad_fixed: redis.Value = .Array([.Int(0), .Int(200), .Int(0), .Int(2), .Int(1000), .Int(200)])
-    assert (try parse_reply(bad_fixed, fixed_budgets)).is_err()
+    assert (try parse_reply(bad_fixed, fixed_budgets, true)).is_err()
     let smooth = prepare_budget("scope", "actor", .Rate(RatePolicy { tokens: 1, period_ms: 1000, burst: 3 }), 1)?
     let smooth_budgets = [smooth]
     let bad_smooth: redis.Value = .Array([.Int(0), .Int(0), .Int(0), .Int(0), .Int(0), .Int(0)])
-    assert (try parse_reply(bad_smooth, smooth_budgets)).is_err()
+    assert (try parse_reply(bad_smooth, smooth_budgets, true)).is_err()
     let bad_smooth_reset: redis.Value = .Array([.Int(1), .Int(0), .Int(1), .Int(2), .Int(0), .Int(0)])
-    assert (try parse_reply(bad_smooth_reset, smooth_budgets)).is_err()
+    assert (try parse_reply(bad_smooth_reset, smooth_budgets, true)).is_err()
     let combined = [prepare_budget("scope", "actor", .Fixed(FixedPolicy { limit: 10, window_ms: 1000 }), 3)?, prepare_budget("scope", "actor", .Rate(RatePolicy { tokens: 1, period_ms: 1000, burst: 3 }), 1)?]
     let stale_smooth: redis.Value = .Array([.Int(0), .Int(1000), .Int(0), .Int(2), .Int(1000), .Int(1000), .Int(1), .Int(3), .Int(500), .Int(0)])
-    assert (try parse_reply(stale_smooth, combined)).is_err()
+    assert (try parse_reply(stale_smooth, combined, true)).is_err()
     let valid_missing: redis.Value = .Array([.Int(0), .Int(1000), .Int(0), .Int(2), .Int(1000), .Int(1000), .Int(1), .Int(3), .Int(0), .Int(0)])
-    let denied = parse_reply(valid_missing, combined)?
+    let denied = parse_reply(valid_missing, combined, true)?
     assert !denied.allowed && denied.budgets[1].remaining == 3 && denied.budgets[1].reset_ms == 0
+}
+
+
+test "limiter script digest matches exact source bytes" {
+    assert std.text.to_hex(std.crypto.sha1(std.bytes.of_str(CONSUME_ALL)).to_vec()) == CONSUME_ALL_SHA
 }
