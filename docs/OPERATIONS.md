@@ -90,6 +90,18 @@ positions are lossless.
    succeed. Observe failures and counts. Document what continuity is and is not
    known.
 
+The [persistence and reconnect evidence](RECOVERY.md) exercises real v1–v4
+state on an owned AOF-backed process, a permanently stale client, a read-only
+replica, a committed write whose reply times out, and an intentionally restored
+older AOF snapshot. An owned replication relay is severed; after manual
+promotion and persisted old-primary restart, both nodes report ROLE master
+yet expose divergent prior charges. ROLE alone is not fencing. It verifies controlled native restart and later independent
+requests, not lossless storage, host/power-failure durability or fencing.
+A correctly formed older policy/counter can look valid, and a lost static
+quota can look fresh. Follow the documented caller-owned connection lifecycle
+and reconciliation policy rather than automatically retrying or reopening
+admission after rollback.
+
 This procedure intentionally does not automate loss detection or cross-primary
 coordination. If the use case requires an absolute never-exceed cap across
 failovers/restore, use a datastore and admission protocol that actually provides

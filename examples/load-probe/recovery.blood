@@ -1,0 +1,134 @@
+namespace load_probe.recovery
+
+priv fn signal_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+priv fn gate() -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Stdio.read_in(mut bytes)? == 1 && bytes.view_of()[0] == 120
+}
+
+priv fn gated_fixture(config: redis.Config) -> bool {
+    if (config.host != "127.0.0.1" && config.host != "localhost") || config.port == 0 ||
+       config.username != "default" || config.password.len() != 32 || config.db != 0 ||
+       config.tls != .Disable || config.connect_timeout_ms != 1000 ||
+       config.write_timeout_ms != 1000 || (config.read_timeout_ms != 2000 && config.read_timeout_ms != 250) { return false }
+    for i in 0..config.password.len() {
+        let b = config.password.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn observed_fixture_pid(mut c: redis.Client) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error, std.Malformed, std.Overflow } {
+    let info = c.cmd_strs(["INFO", "server"])?.into_str()?
+    for line in info.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("process_id:") { return std.num.parse_u64(trimmed[11..trimmed.len()])? }
+    }
+    0
+}
+
+pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, tls.Disabled } {
+        let args = std.os.args()
+        if args.len() != 3 { return 2 }
+        let url = args[0]
+        let config = redis.Config.from_url(url)?
+        if !gated_fixture(config) { return 2 }
+        let pid = std.num.parse_u64(args[2])?
+        if pid == 0 { return 2 }
+        let mode = args[1]
+        let rate = blood_ratelimit.RatePolicy { tokens: 1, period_ms: 3_600_000, burst: 10 }
+        let sliding = blood_ratelimit.SlidingPolicy { limit: 10, window_ms: 3_600_000 }
+        let fixed = blood_ratelimit.FixedPolicy { limit: 10, window_ms: 3_600_000 }
+        if mode == "restart" {
+            let stale = redis.Client.connect_url(url)?
+            defer stale.close()
+            if observed_fixture_pid(mut stale)? != pid { return 2 }
+            let seed = blood_ratelimit.consume_weighted(mut stale, "recovery", "actor", fixed.limit, fixed.window_ms, 3)?
+            if !seed.allowed || seed.remaining != 7 { return 2 }
+            if !blood_ratelimit.consume_rate(mut stale, "recovery", "actor", rate, 2)?.allowed { return 2 }
+            if !blood_ratelimit.consume_sliding(mut stale, "recovery", "actor", sliding, 2)?.allowed { return 2 }
+            let _ = blood_ratelimit.configure_dynamic(mut stale, "recovery", "policy", 0, 10, fixed.window_ms)?
+            let initial = blood_ratelimit.consume_dynamic(mut stale, "recovery", "policy", "actor", 3)?
+            if initial.policy.revision != 1 || initial.quota.remaining != 7 { return 2 }
+            let updated = blood_ratelimit.configure_dynamic(mut stale, "recovery", "policy", 1, 8, fixed.window_ms)?
+            if updated != .Applied(blood_ratelimit.DynamicPolicy { revision: 2, limit: 8, window_ms: fixed.window_ms }) { return 2 }
+            signal_line("seeded")?
+            if !gate()? { return 2 }
+            // This is the same native Client object whose TCP peer exited.
+            // It must fail closed and never recreate its connection itself.
+            if (try blood_ratelimit.consume_weighted(mut stale, "recovery", "actor", fixed.limit, fixed.window_ms, 1)) != .Err(blood_ratelimit.Error.Unavailable) { return 2 }
+            if !stale.is_closed() { return 2 }
+            if (try blood_ratelimit.consume_weighted(mut stale, "recovery", "actor", fixed.limit, fixed.window_ms, 1)) != .Err(blood_ratelimit.Error.Unavailable) { return 2 }
+            signal_line("stale-unavailable")?
+            if !gate()? { return 2 }
+            // Separate trusted connection for a new independent request, not a
+            // replay of either failed charge on the old object.
+            let fresh = redis.Client.connect_url(url)?
+            defer fresh.close()
+            let restarted_pid = observed_fixture_pid(mut fresh)?
+            if restarted_pid == 0 || restarted_pid == pid { return 2 }
+            let charged = blood_ratelimit.consume_weighted(mut fresh, "recovery", "actor", fixed.limit, fixed.window_ms, 2)?
+            if !charged.allowed || charged.remaining != 5 { return 2 }
+            let dynamic = blood_ratelimit.consume_dynamic(mut fresh, "recovery", "policy", "actor", 1)?
+            if !dynamic.quota.allowed || dynamic.policy.revision != 2 || dynamic.quota.remaining != 4 { return 2 }
+            let rate_view = blood_ratelimit.peek(mut fresh, blood_ratelimit.Budget { scope: "recovery", identity: "actor", policy: .Rate(rate), weight: 1 })?
+            let sliding_view = blood_ratelimit.peek(mut fresh, blood_ratelimit.Budget { scope: "recovery", identity: "actor", policy: .Sliding(sliding), weight: 1 })?
+            if !rate_view.eligible || !sliding_view.eligible { return 2 }
+            let changed = blood_ratelimit.configure_dynamic(mut fresh, "recovery", "policy", 2, 9, fixed.window_ms)?
+            if changed != .Applied(blood_ratelimit.DynamicPolicy { revision: 3, limit: 9, window_ms: fixed.window_ms }) { return 2 }
+            if !blood_ratelimit.consume_weighted(mut fresh, "late-only", "actor", fixed.limit, fixed.window_ms, 1)?.allowed { return 2 }
+            let _ = blood_ratelimit.configure_dynamic(mut fresh, "late-only", "policy", 0, 10, fixed.window_ms)?
+            if !blood_ratelimit.consume_dynamic(mut fresh, "late-only", "policy", "actor", 1)?.quota.allowed { return 2 }
+            signal_line("fresh-independent")?
+            return 0
+        }
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        if observed_fixture_pid(mut c)? != pid { return 2 }
+        if mode == "rollback" {
+            // Deliberately demonstrate limitations on restored known-old fixture
+            // state. Never use this as an automated production recovery plan.
+            let snapshot = blood_ratelimit.peek(mut c, blood_ratelimit.Budget { scope: "recovery", identity: "actor", policy: .Fixed(fixed), weight: 1 })?
+            if snapshot.remaining != 7 { return 2 }
+            let policy = blood_ratelimit.get_dynamic_policy(mut c, "recovery", "policy")?
+            if policy.revision != 2 || policy.limit != 8 { return 2 }
+            if (try blood_ratelimit.consume_dynamic(mut c, "late-only", "policy", "actor", 1)) != .Err(blood_ratelimit.Error.InvalidState) { return 2 }
+            let missing = blood_ratelimit.peek(mut c, blood_ratelimit.Budget { scope: "late-only", identity: "actor", policy: .Fixed(fixed), weight: 1 })?
+            if !missing.eligible || missing.remaining != 10 { return 2 }
+            let fresh = blood_ratelimit.consume_weighted(mut c, "late-only", "actor", fixed.limit, fixed.window_ms, 2)?
+            if !fresh.allowed || fresh.remaining != 8 { return 2 }
+            signal_line("known-rollback-limits")?
+        } else if mode == "replica" {
+            if (try blood_ratelimit.observe_primary(mut c)) != .Err(blood_ratelimit.Error.InvalidState) { return 2 }
+            if (try blood_ratelimit.consume_weighted(mut c, "late-only", "actor", fixed.limit, fixed.window_ms, 1)) != .Err(blood_ratelimit.Error.Unavailable) { return 2 }
+            signal_line("replica-write-unavailable")?
+        } else if mode == "partition-old" {
+            // Deliberate limit experiment on the still-reachable old fixture
+            // primary, never a recommended automatic fallback.
+            blood_ratelimit.observe_primary(mut c)?
+            let debit = blood_ratelimit.consume_weighted(mut c, "late-only", "actor", fixed.limit, fixed.window_ms, 3)?
+            if !debit.allowed || debit.remaining != 5 { return 2 }
+            signal_line("partition-old-committed")?
+        } else if mode == "role-snapshot" {
+            // Read-only observation: even two divergent nodes can report
+            // master. Do not authorize a real protected action from a snapshot.
+            blood_ratelimit.observe_primary(mut c)?
+            let snapshot = blood_ratelimit.peek(mut c, blood_ratelimit.Budget { scope: "late-only", identity: "actor", policy: .Fixed(fixed), weight: 1 })?
+            signal_line("role-master-remaining:${snapshot.remaining}")?
+        } else if mode == "timeout" {
+            if (try blood_ratelimit.consume_weighted(mut c, "timeout", "actor", fixed.limit, fixed.window_ms, 2)) != .Err(blood_ratelimit.Error.Unavailable) { return 2 }
+            if !c.is_closed() { return 2 }
+            if (try blood_ratelimit.consume_weighted(mut c, "timeout", "actor", fixed.limit, fixed.window_ms, 1)) != .Err(blood_ratelimit.Error.Unavailable) { return 2 }
+            signal_line("timeout-closed")?
+        } else if mode == "next" {
+            let next = blood_ratelimit.consume_weighted(mut c, "timeout", "actor", fixed.limit, fixed.window_ms, 3)?
+            if !next.allowed || next.remaining != 5 { return 2 }
+            signal_line("fresh-after-timeout")?
+        } else { return 2 }
+        0
+    }
+}
