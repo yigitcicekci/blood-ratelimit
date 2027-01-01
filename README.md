@@ -1,23 +1,23 @@
 # blood-ratelimit (experimental)
 
-Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.5.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
+Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.6.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
 
 ## Packages
 
-- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), sliding window counter, read-only quota inspection, atomic multi-budget admission, opt-in metrics and verified TLS connection construction.
+- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), sliding window counter, read-only quota inspection, dynamic fixed-window policies, trusted-administrator reset, atomic multi-budget admission, opt-in metrics and verified TLS connection construction.
 - `blood_ratelimit_http` (`pkg/http_adapter`): optional HTTP response adapter backed by Blood's official HTTP package. The core does not depend on HTTP or a native TLS provider.
 
 ## Install from Git
 
-Blood 0.0.30 uses Git repositories and version tags for third-party packages, rather than a central registry. Install from an immutable reviewed commit, or from the `v0.5.0` tag **once it is published**. See the [version-matched upstream package guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/packages.md).
+Blood 0.0.30 uses Git repositories and version tags for third-party packages, rather than a central registry. Install from an immutable reviewed commit, or from the `v0.6.0` tag **once it is published**. See the [version-matched upstream package guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/packages.md).
 
 ```sh
-# After v0.5.0 is tagged, preview package resolution and capability requirements.
-blood pkg add github:yigitcicekci/blood-ratelimit@v0.5.0 --name=blood_ratelimit --path=pkg/limiter --dry-run
-blood pkg add github:yigitcicekci/blood-ratelimit@v0.5.0 --name=blood_ratelimit_http --path=pkg/http_adapter --dry-run
+# After v0.6.0 is tagged, preview package resolution and capability requirements.
+blood pkg add github:yigitcicekci/blood-ratelimit@v0.6.0 --name=blood_ratelimit --path=pkg/limiter --dry-run
+blood pkg add github:yigitcicekci/blood-ratelimit@v0.6.0 --name=blood_ratelimit_http --path=pkg/http_adapter --dry-run
 ```
 
-Before the tag exists, replace `@v0.5.0` with `@<reviewed-40-character-commit-SHA>`. The core is sufficient for callers that do not use Blood's HTTP package. Grant only the required capabilities in your standalone `package.blood`, then run `blood pkg lock` and `blood check --frozen`. Commit the generated lockfile. The HTTP adapter and core must both resolve to the same immutable revision when using public core types.
+Before the tag exists, replace `@v0.6.0` with `@<reviewed-40-character-commit-SHA>`. The core is sufficient for callers that do not use Blood's HTTP package. Grant only the required capabilities in your standalone `package.blood`, then run `blood pkg lock` and `blood check --frozen`. Commit the generated lockfile. The HTTP adapter and core must both resolve to the same immutable revision when using public core types.
 
 For ready-to-use manifest examples and grant details, see [installation](docs/INSTALL.md). The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
 
@@ -107,6 +107,12 @@ If upgrading an ACL-restricted client from earlier code, grant both `EVALSHA` an
 ### Optional HTTP adapter
 
 `blood_ratelimit_http.rejection(try consume_weighted(...))` returns an optional early HTTP response: 429 with Retry-After and relative quota headers, or generic 503 on failure. Only `.None` permits the protected handler. `with_quota` attaches safe informational headers and `Cache-Control: no-store`; it does not authenticate requests or choose user IDs. `rejection_combined(try consume_all(...))` uses the overall retry delay for 429 or generic 503; it deliberately omits misleading aggregate remaining/reset headers. The runnable [loopback HTTP example](examples/http-demo) uses a configured demo identity, not untrusted request headers, and is not a production server.
+
+### Trusted policy management
+
+The optional [dynamic fixed-window API](docs/DYNAMIC.md) reads the active centrally stored policy and quota in one operation. Limit changes use a revision-checked administrative update, preserve the same actor counters and cannot silently reset the window. Existing fixed/rate/sliding APIs remain unchanged. Dynamic policies are intentionally limited to fixed windows and are not accepted by the static combined-budget API.
+
+An explicit [trusted-administrator reset](docs/RESET.md) deletes one exact static budget. Never expose it as an unauthenticated/public action. The separate dynamic reset is revision-guarded and never deletes the policy itself; see the dynamic documentation.
 
 ### Optional metrics
 

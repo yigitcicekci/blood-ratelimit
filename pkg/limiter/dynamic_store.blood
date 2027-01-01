@@ -1,0 +1,159 @@
+namespace blood_ratelimit
+
+/// All dynamic operations read and validate the durable policy in one script.
+/// Quota operations never modify the policy. Configuration never alters quota.
+priv const DYNAMIC: str = """
+local operation = ARGV[1]
+local raw = redis.call('GET', KEYS[1])
+local revision
+local limit
+local window
+if raw then
+  local r, l, w = string.match(raw, '^(%d+):(%d+):(%d+)$')
+  if not r or not l or not w then return {-1} end
+  revision = tonumber(r)
+  limit = tonumber(l)
+  window = tonumber(w)
+  if not revision or revision < 1 or revision > 1000000000 or
+      not limit or limit < 1 or limit > 1000000000 or
+      not window or window < 1 or window > 86400000 or
+      string.format('%.0f', revision) ~= r or string.format('%.0f', limit) ~= l or
+      string.format('%.0f', window) ~= w or redis.call('PTTL', KEYS[1]) ~= -1 then
+    return {-1}
+  end
+end
+
+if operation == 'configure' then
+  local expected = tonumber(ARGV[2])
+  local next_limit = tonumber(ARGV[3])
+  local next_window = tonumber(ARGV[4])
+  if not raw then
+    if expected ~= 0 then return {0} end
+    revision = 0
+  else
+    if expected ~= revision then return {0} end
+    if next_window ~= window or revision == 1000000000 then return {-2} end
+  end
+  revision = revision + 1
+  redis.call('SET', KEYS[1], string.format('%.0f:%.0f:%.0f', revision, next_limit, next_window))
+  return {1, revision, next_limit, next_window}
+end
+
+if not raw then return {-1} end
+if operation == 'get' then return {1, revision, limit, window} end
+if operation == 'reset' then
+  if tonumber(ARGV[2]) ~= revision then return {0} end
+  -- An explicit operator reset may remove a corrupt counter; the policy is
+  -- still validated and unaffected. No automatic replay after a lost reply.
+  return {1, redis.call('DEL', KEYS[2])}
+end
+
+local weight = tonumber(ARGV[2])
+if weight > limit then return {-2} end
+local value = redis.call('GET', KEYS[2])
+local count = 0
+local ttl = 0
+if value then
+  count = tonumber(value)
+  ttl = redis.call('PTTL', KEYS[2])
+  -- A lowered policy may have an existing count greater than its NEW limit.
+  -- Validate against the original supported bound, never clamp stored count.
+  if not count or count < 1 or count > 1000000000 or
+      string.format('%.0f', count) ~= value or ttl < 0 or ttl > window then
+    return {-1}
+  end
+end
+local remaining = math.max(0, limit - count)
+if weight > remaining then
+  return {1, revision, limit, window, 0, remaining, ttl, ttl}
+end
+if operation == 'consume' then
+  if value then
+    redis.call('INCRBY', KEYS[2], weight)
+  else
+    redis.call('SET', KEYS[2], ARGV[2], 'PX', window)
+    ttl = window
+  end
+  remaining = remaining - weight
+end
+return {1, revision, limit, window, 1, remaining, ttl, 0}
+"""
+
+priv const DYNAMIC_SHA: str = "e98cbf50a60394475dfcc0eee3dc4feef3cfe552"
+
+priv fn configure_dynamic_key(mut client: redis.Client, move key: str, expected_revision: u64, limit: u64, window_ms: u64) -> PolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = run_script(mut client, DYNAMIC, DYNAMIC_SHA, [key], ["configure", "$expected_revision", "$limit", "$window_ms"], false)?
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() == 1 && values[0] == .Int(0) { return .Conflict }
+    let policy = decode_policy(values)?
+    if policy.revision != expected_revision + 1 || policy.limit != limit || policy.window_ms != window_ms { fail .InvalidState }
+    .Applied(policy)
+}
+
+priv fn get_dynamic_key(mut client: redis.Client, move key: str) -> DynamicPolicy needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = run_script(mut client, DYNAMIC, DYNAMIC_SHA, [key], ["get"], true)?
+    let .Array(values) = reply else { fail .InvalidState }
+    decode_policy(values)?
+}
+
+priv fn dynamic_quota(mut client: redis.Client, move policy_key: str, move counter_key: str, weight: u64, commit: bool) -> DynamicInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let operation = if commit { "consume" } else { "peek" }
+    let reply = run_script(mut client, DYNAMIC, DYNAMIC_SHA, [policy_key, counter_key], [operation, "$weight"], !commit)?
+    decode_dynamic_quota(reply, weight, commit)?
+}
+
+priv fn reset_dynamic_key(mut client: redis.Client, move policy_key: str, move counter_key: str, expected_revision: u64) -> DynamicReset needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = run_script(mut client, DYNAMIC, DYNAMIC_SHA, [policy_key, counter_key], ["reset", "$expected_revision"], false)?
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() == 1 && values[0] == .Int(0) { return .Conflict }
+    if values.len() != 2 || values[0] != .Int(1) { fail .InvalidState }
+    let .Int(removed) = values[1] else { fail .InvalidState }
+    if removed != 0 && removed != 1 { fail .InvalidState }
+    .Applied(removed == 1)
+}
+
+priv fn decode_policy(values: [redis.Value]) -> DynamicPolicy fails { Error } {
+    if values.len() == 1 && values[0] == .Int(-2) { fail .InvalidPolicy }
+    if values.len() != 4 || values[0] != .Int(1) { fail .InvalidState }
+    let .Int(revision) = values[1] else { fail .InvalidState }
+    let .Int(limit) = values[2] else { fail .InvalidState }
+    let .Int(window_ms) = values[3] else { fail .InvalidState }
+    if revision < 1 || revision > 1_000_000_000 || limit < 1 || limit > 1_000_000_000 || window_ms < 1 || window_ms > 86_400_000 {
+        fail .InvalidState
+    }
+    DynamicPolicy { revision: revision.to_u64(), limit: limit.to_u64(), window_ms: window_ms.to_u64() }
+}
+
+priv fn decode_dynamic_quota(reply: redis.Value, weight: u64, commit: bool) -> DynamicInspection fails { Error } {
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() == 1 && values[0] == .Int(-2) { fail .InvalidPolicy }
+    if values.len() != 8 { fail .InvalidState }
+    let policy = decode_policy(values.view_of()[0..4])?
+    if weight == 0 || weight > policy.limit { fail .InvalidState }
+    let .Int(eligible) = values[4] else { fail .InvalidState }
+    let .Int(remaining) = values[5] else { fail .InvalidState }
+    let .Int(reset) = values[6] else { fail .InvalidState }
+    let .Int(retry) = values[7] else { fail .InvalidState }
+    if (eligible != 0 && eligible != 1) || remaining < 0 || reset < 0 || retry < 0 { fail .InvalidState }
+    let rem = remaining.to_u64()
+    let ttl = reset.to_u64()
+    let delay = retry.to_u64()
+    if rem > policy.limit || ttl > policy.window_ms || (rem == policy.limit && ttl != 0) { fail .InvalidState }
+    if eligible == 1 {
+        if delay != 0 || (commit && rem > policy.limit - weight) || (!commit && rem < weight) { fail .InvalidState }
+    } else if rem >= weight || delay != ttl {
+        fail .InvalidState
+    }
+    DynamicInspection { policy, quota: BudgetDecision { eligible: eligible == 1, remaining: rem, reset_ms: ttl, retry_after_ms: delay } }
+}
+
+test "dynamic reply decoding rejects malformed or impossible policy and quota snapshots" {
+    assert (try decode_policy([.Int(1), .Int(0), .Int(1), .Int(1000)])).is_err()
+    assert (try decode_policy([.Int(1), .Int(1), .Int(1), .Int(0)])).is_err()
+    let bad: redis.Value = .Array([.Int(1), .Int(2), .Int(10), .Int(1000), .Int(1), .Int(9), .Int(1000), .Int(0)])
+    assert (try decode_dynamic_quota(bad, 2, true)).is_err()
+    let denied: redis.Value = .Array([.Int(1), .Int(2), .Int(10), .Int(1000), .Int(0), .Int(0), .Int(1000), .Int(999)])
+    assert (try decode_dynamic_quota(denied, 2, false)).is_err()
+    let good: redis.Value = .Array([.Int(1), .Int(2), .Int(10), .Int(1000), .Int(1), .Int(10), .Int(0), .Int(0)])
+    assert decode_dynamic_quota(good, 2, false)?.quota.eligible
+}

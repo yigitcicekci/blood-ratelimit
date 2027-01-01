@@ -1,0 +1,184 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "dynamic script digest matches real Redis SCRIPT LOAD" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let digest = c.cmd_strs(["SCRIPT", "LOAD", DYNAMIC])?
+        let .Bulk(value) = digest else {
+            assert false
+            return
+        }
+        assert value == std.bytes.of_str(DYNAMIC_SHA)
+    }
+}
+
+@tag("integration")
+test "dynamic revision CAS changes limits without resetting consumed quota or TTL" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let operator = redis.Client.connect_url(url)?
+        defer operator.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = dynamic_policy_key(scope, "api")?
+        let counter = dynamic_counter_key(scope, "api", "actor")?
+        let first = DynamicPolicy { revision: 1, limit: 10, window_ms: 60_000 }
+        assert configure_dynamic(mut operator, scope, "api", 0, 10, 60_000)? == .Applied(first)
+        assert configure_dynamic(mut operator, scope, "api", 0, 10, 60_000)? == .Conflict
+        assert get_dynamic_policy(mut c, scope, "api")? == first
+        assert operator.pttl(key)? == -1 && operator.get_str(key)? == .Some("1:10:60000")
+        let snapshot = peek_dynamic(mut c, scope, "api", "actor", 7)?
+        assert snapshot.policy == first && snapshot.quota.eligible && snapshot.quota.remaining == 10
+        assert c.pttl(counter)? == -2
+        let accepted = consume_dynamic(mut c, scope, "api", "actor", 7)?
+        assert accepted.policy == first && accepted.quota.allowed && accepted.quota.remaining == 3
+        let ttl = c.pttl(counter)?
+        let lower = DynamicPolicy { revision: 2, limit: 5, window_ms: 60_000 }
+        assert configure_dynamic(mut operator, scope, "api", 1, 5, 60_000)? == .Applied(lower)
+        assert c.get_str(counter)? == .Some("7") && c.pttl(counter)? <= ttl
+        assert configure_dynamic(mut operator, scope, "api", 1, 100, 60_000)? == .Conflict
+        assert (try configure_dynamic(mut operator, scope, "api", 2, 5, 60_001)) == .Err(Error.InvalidPolicy)
+        assert get_dynamic_policy(mut c, scope, "api")? == lower
+        let denied = consume_dynamic(mut c, scope, "api", "actor", 1)?
+        assert denied.policy == lower && !denied.quota.allowed && denied.quota.remaining == 0 && denied.quota.retry_after_ms == denied.quota.reset_ms
+        let read = peek_dynamic(mut c, scope, "api", "actor", 1)?
+        assert read.policy == lower && !read.quota.eligible && read.quota.remaining == 0
+        assert (try consume_dynamic(mut c, scope, "api", "actor", 6)) == .Err(Error.InvalidPolicy)
+        assert c.get_str(counter)? == .Some("7") && c.pttl(counter)? <= ttl
+        let raised = DynamicPolicy { revision: 3, limit: 9, window_ms: 60_000 }
+        assert configure_dynamic(mut operator, scope, "api", 2, 9, 60_000)? == .Applied(raised)
+        let after = consume_dynamic(mut c, scope, "api", "actor", 2)?
+        assert after.policy == raised && after.quota.allowed && after.quota.remaining == 0
+        assert c.get_str(counter)? == .Some("9") && c.pttl(counter)? <= ttl
+        assert operator.pttl(key)? == -1 && operator.get_str(key)? == .Some("3:9:60000")
+    }
+}
+
+@tag("integration")
+test "dynamic lowered limit denies until old window expires without expiring its policy" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = dynamic_policy_key(scope, "api")?
+        let counter = dynamic_counter_key(scope, "api", "actor")?
+        let _ = configure_dynamic(mut c, scope, "api", 0, 3, 600)?
+        assert consume_dynamic(mut c, scope, "api", "actor", 3)?.quota.allowed
+        let _ = configure_dynamic(mut c, scope, "api", 1, 1, 600)?
+        assert !consume_dynamic(mut c, scope, "api", "actor", 1)?.quota.allowed
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while c.pttl(counter)? >= 0 && std.sys.Clock.now() < deadline {}
+        assert c.pttl(counter)? == -2
+        let fresh = consume_dynamic(mut c, scope, "api", "actor", 1)?
+        assert fresh.quota.allowed && fresh.policy.revision == 2 && fresh.quota.remaining == 0
+        assert c.get_str(key)? == .Some("2:1:600") && c.pttl(key)? == -1
+    }
+}
+
+@tag("integration")
+test "dynamic missing malformed or expiring policy and corrupt counter fail closed" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = dynamic_policy_key(scope, "api")?
+        let counter = dynamic_counter_key(scope, "api", "actor")?
+        assert (try consume_dynamic(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert (try peek_dynamic(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert (try get_dynamic_policy(mut c, scope, "api")) == .Err(Error.InvalidState)
+        assert configure_dynamic(mut c, scope, "api", 1, 10, 60_000)? == .Conflict
+        assert c.pttl(counter)? == -2 && c.pttl(key)? == -2
+        for invalid in ["01:10:60000", "1:0:60000", "0:10:60000", "1:10:86400001", "1:1000000001:60000", "1:10:60000:trailing"] {
+            c.set(key, invalid)?
+            assert (try configure_dynamic(mut c, scope, "api", 0, 10, 60_000)) == .Err(Error.InvalidState)
+            assert (try consume_dynamic(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+            assert c.pttl(counter)? == -2
+        }
+        c.set_ex(key, "1:10:60000", 60)?
+        assert (try get_dynamic_policy(mut c, scope, "api")) == .Err(Error.InvalidState)
+        assert (try consume_dynamic(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert c.pttl(counter)? == -2
+        c.set(key, "1000000000:10:60000")?
+        assert (try configure_dynamic(mut c, scope, "api", 1_000_000_000, 11, 60_000)) == .Err(Error.InvalidPolicy)
+        c.set(key, "1:10:60000")?
+        c.set(counter, "1")?
+        assert (try consume_dynamic(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        c.set_ex(counter, "01", 60)?
+        assert (try peek_dynamic(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        c.set_ex(counter, "1000000001", 60)?
+        assert (try consume_dynamic(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert reset_dynamic(mut c, scope, "api", "actor", 1)? == .Applied(true)
+        assert c.pttl(counter)? == -2 && c.get_str(key)? == .Some("1:10:60000")
+    }
+}
+
+@tag("integration")
+test "dynamic exact reset CAS isolates policies tenants and actors" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let other = "$scope-other"
+        let first = dynamic_counter_key(scope, "api", "actor")?
+        let second = dynamic_counter_key(scope, "api", "other")?
+        let third = dynamic_counter_key(other, "api", "actor")?
+        let fourth = dynamic_counter_key(scope, "other", "actor")?
+        let _ = configure_dynamic(mut c, scope, "api", 0, 10, 60_000)?
+        let _ = configure_dynamic(mut c, other, "api", 0, 10, 60_000)?
+        let _ = configure_dynamic(mut c, scope, "other", 0, 10, 60_000)?
+        assert consume_dynamic(mut c, scope, "api", "actor", 5)?.quota.allowed
+        assert consume_dynamic(mut c, scope, "api", "other", 4)?.quota.allowed
+        assert consume_dynamic(mut c, other, "api", "actor", 3)?.quota.allowed
+        assert consume_dynamic(mut c, scope, "other", "actor", 2)?.quota.allowed
+        let _ = configure_dynamic(mut c, scope, "api", 1, 8, 60_000)?
+        assert reset_dynamic(mut c, scope, "api", "actor", 1)? == .Conflict
+        assert c.get_str(first)? == .Some("5")
+        assert reset_dynamic(mut c, scope, "api", "actor", 2)? == .Applied(true)
+        assert reset_dynamic(mut c, scope, "api", "actor", 2)? == .Applied(false)
+        assert c.pttl(first)? == -2
+        assert c.get_str(second)? == .Some("4") && c.get_str(third)? == .Some("3") && c.get_str(fourth)? == .Some("2")
+        assert get_dynamic_policy(mut c, scope, "api")?.revision == 2
+        assert get_dynamic_policy(mut c, other, "api")?.revision == 1
+        assert consume_dynamic(mut c, scope, "api", "actor", 8)?.quota.allowed
+    }
+}
+
+@tag("integration")
+test "dynamic runtime ACL can debit counters but cannot configure policy or call DEL reset" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        let data = redis.Client.connect_url(url)?
+        defer data.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let user = "runtime-$scope"
+        let key = dynamic_policy_key(scope, "api")?
+        let counter = dynamic_counter_key(scope, "api", "actor")?
+        let _ = configure_dynamic(mut control, scope, "api", 0, 10, 60_000)?
+        // EVAL declares its keys RW; Redis 7 selectors separate command and
+        // key permissions so only counter SET/INCRBY are possible.
+        let _ = control.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password",
+            "(+eval +evalsha ~$key ~$counter)",
+            "(+eval_ro +evalsha_ro %R~$key %R~$counter)",
+            "(+get +pttl %R~$key %R~$counter)",
+            "(+set +incrby ~$counter)"] )?
+        let _ = data.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
+        assert get_dynamic_policy(mut data, scope, "api")?.revision == 1
+        assert peek_dynamic(mut data, scope, "api", "actor", 1)?.quota.remaining == 10
+        assert consume_dynamic(mut data, scope, "api", "actor", 1)?.quota.allowed
+        assert consume_dynamic(mut data, scope, "api", "actor", 2)?.quota.remaining == 7
+        assert (try configure_dynamic(mut data, scope, "api", 1, 100, 60_000)) == .Err(Error.Unavailable)
+        assert (try data.cmd_strs(["SET", key.clone(), "2:100:60000"])).is_err()
+        assert (try reset_dynamic(mut data, scope, "api", "actor", 1)) == .Err(Error.Unavailable)
+        assert control.get_str(key)? == .Some("1:10:60000") && control.get_str(counter)? == .Some("3")
+        let _ = control.cmd_strs(["ACL", "DELUSER", user])?
+    }
+}

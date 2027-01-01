@@ -10,6 +10,34 @@ pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError 
         let mode = args[2]
         let c = redis.Client.connect_url(args[0])?
         defer c.close()
+        if mode == "dynamic-config" {
+            let update = blood_ratelimit.configure_dynamic(mut c, args[1], "same", 0, 10, 60_000)?
+            let .Applied(policy) = update else { return 2 }
+            if policy.revision != 1 || policy.limit != 10 { return 2 }
+            std.sys.Stdio.write_out(std.json.encode(Report { allowed: 1, latencies_ns: [] }))?
+            return 0
+        }
+        if mode == "dynamic-update" {
+            let update = blood_ratelimit.configure_dynamic(mut c, args[1], "same", 1, 11, 60_000)?
+            let applied = match update {
+                .Applied(policy) => if policy.revision == 2 && policy.limit == 11 { 1u64 } else { return 2 },
+                .Conflict => 0u64,
+            }
+            std.sys.Stdio.write_out(std.json.encode(Report { allowed: applied, latencies_ns: [] }))?
+            return 0
+        }
+        if mode == "reset" {
+            let result = blood_ratelimit.reset(mut c, args[1], "same", .Fixed(blood_ratelimit.FixedPolicy { limit: 10, window_ms: 60_000 }))?
+            let deleted = if result == .Deleted { 1u64 } else { 0u64 }
+            std.sys.Stdio.write_out(std.json.encode(Report { allowed: deleted, latencies_ns: [] }))?
+            return 0
+        }
+        if mode == "dynamic-reset" {
+            let result = blood_ratelimit.reset_dynamic(mut c, args[1], "same", "same", 1)?
+            let .Applied(deleted) = result else { return 2 }
+            std.sys.Stdio.write_out(std.json.encode(Report { allowed: if deleted { 1u64 } else { 0u64 }, latencies_ns: [] }))?
+            return 0
+        }
         let allowed = 0u64
         let latencies: Vec<u64> = []
         let policy = blood_ratelimit.RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 }
@@ -23,6 +51,8 @@ pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError 
                 "sliding" => blood_ratelimit.consume_sliding(mut c, args[1], "same", blood_ratelimit.SlidingPolicy { limit: 10, window_ms: 3_600_000 }, 1)?.allowed,
                 "weighted-sliding" => blood_ratelimit.consume_sliding(mut c, args[1], "same", blood_ratelimit.SlidingPolicy { limit: 10, window_ms: 3_600_000 }, 3)?.allowed,
                 "peek" => blood_ratelimit.peek(mut c, blood_ratelimit.Budget { scope: args[1].clone(), identity: "same", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 })?.eligible,
+                "dynamic" => blood_ratelimit.consume_dynamic(mut c, args[1], "same", "same", 1)?.quota.allowed,
+                "dynamic-peek" => blood_ratelimit.peek_dynamic(mut c, args[1], "same", "same", 1)?.quota.eligible,
                 "combined" => {
                     let fixed = blood_ratelimit.Budget {
                         scope: args[1].clone(), identity: "same", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 3

@@ -1,0 +1,23 @@
+namespace blood_ratelimit
+
+/// Repository owns the single exact DEL. Never retry an ambiguous deletion:
+/// another request could recreate the key before a second DEL.
+priv fn reset_prepared(mut client: redis.Client, prepared: PreparedBudget) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let removed = client.del(prepared.key) catch { _ => fail .Unavailable }
+    decode_reset_count(removed)?
+}
+
+priv fn decode_reset_count(removed: i64) -> ResetOutcome fails { Error } {
+    match removed {
+        0 => .Missing,
+        1 => .Deleted,
+        _ => fail .InvalidState,
+    }
+}
+
+test "administrative reset only accepts exact DEL reply counts" {
+    assert decode_reset_count(0)? == .Missing
+    assert decode_reset_count(1)? == .Deleted
+    assert (try decode_reset_count(-1)) == .Err(Error.InvalidState)
+    assert (try decode_reset_count(2)) == .Err(Error.InvalidState)
+}

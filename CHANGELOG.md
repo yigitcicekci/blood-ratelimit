@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.5.0 (experimental; unreleased)
+## 0.6.0 (experimental; unreleased)
+
+- Centrally stored dynamic fixed-window policies, revision-checked create/update, authoritative configuration read, stable counter keys, and no quota reset when the limit changes.
+- Exact, caller-authorized static quota reset; revision-guarded dynamic counter reset. No wildcard deletion, global reset, unauthenticated HTTP management surface, or automatic retry.
+- Native Redis/Valkey revision, tenant isolation, ACL, mutation, corruption and contention checks. Existing v1–v3 static policies remain compatible.
+
+## 0.5.0 (experimental)
 
 - Use EVALSHA/EVALSHA_RO and fall back to the matching source script only on typed NOSCRIPT. No retries on permissions or ambiguous responses. Restricted ACLs must explicitly allow the new commands.
 - Read-only `peek` and `peek_all` observe quota without admission or extension, enforced by Redis read-only commands.
