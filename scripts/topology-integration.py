@@ -76,11 +76,27 @@ class Fixture:
             p = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT)
         self.processes.append(p)
 
-        def ready():
-            require(p.poll() is None, f'{name} exited: {(path / "server.log").read_text()}')
-            return self.info(port, 'server').get('process_id') == str(p.pid)
-        until(f'owned {name}', ready)
-        return p
+        def startup_log():
+            # A fatal configuration error must not disappear in the readiness
+            # retry loop. Include only a bounded tail of this owned node's log.
+            with (path / 'server.log').open('rb') as log:
+                log.seek(max(0, log.seek(0, 2) - 4096))
+                return log.read(4096).decode('utf-8', errors='replace')
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if p.poll() is not None:
+                raise RuntimeError(f'{name} exited during startup (code {p.returncode}): {startup_log()}')
+            try:
+                pid = self.info(port, 'server').get('process_id')
+            except (RuntimeError, subprocess.TimeoutExpired, ValueError):
+                time.sleep(0.15)
+                continue
+            if pid is not None:
+                require(pid == str(p.pid), f'{name} port belongs to unexpected process {pid}')
+                return p
+            time.sleep(0.15)
+        raise RuntimeError(f'timed out waiting for owned {name}: {startup_log()}')
 
     def stop(self, process):
         if process.poll() is None:
@@ -100,11 +116,30 @@ def fixed_key(scope, limit=2):
     return f'blood-rl:v1:{len(scope)}:{scope}:{limit}:3600000:same'
 
 
+def loopback_cluster_flags(f):
+    # Discover the optional configuration on an owned standalone process, not
+    # via version guessing or retrying a failed cluster startup. Redis 8.12+
+    # protects its bus by default. Only this disposable loopback fixture waives
+    # bus TLS authentication; never change production/client configuration.
+    port, = ports(1)
+    p = f.node('cluster-capability', port)
+    try:
+        result = f.cli(port, 'CONFIG', 'GET', 'cluster-bus-port-protected-mode').splitlines()
+        if result == ['cluster-bus-port-protected-mode', 'yes']:
+            print('Owned loopback Cluster fixture: explicitly waiving optional bus protection', flush=True)
+            return ('--cluster-bus-port-protected-mode', 'no')
+        require(result in ([], ['cluster-bus-port-protected-mode', 'no']), 'Unexpected cluster bus protection setting')
+        return ()
+    finally:
+        f.stop(p)
+
+
 def cluster(f):
+    loopback_flags = loopback_cluster_flags(f)
     p = ports(6)
     nodes, buses = p[:3], p[3:]
     for i, (node, bus) in enumerate(zip(nodes, buses)):
-        f.node(f'cluster-{i}', node, '--cluster-enabled', 'yes', '--cluster-port', bus, '--cluster-announce-ip', '127.0.0.1', '--cluster-announce-port', node, '--cluster-announce-bus-port', bus, '--cluster-config-file', 'nodes.conf', '--cluster-node-timeout', '2000')
+        f.node(f'cluster-{i}', node, '--cluster-enabled', 'yes', '--cluster-port', bus, '--cluster-announce-ip', '127.0.0.1', '--cluster-announce-port', node, '--cluster-announce-bus-port', bus, '--cluster-config-file', 'nodes.conf', '--cluster-node-timeout', '2000', *loopback_flags)
     run([f.args.cli, '--cluster', 'create', *[f'127.0.0.1:{p}' for p in nodes], '--cluster-replicas', '0', '--cluster-yes'], 60)
     until('cluster state', lambda: all('cluster_state:ok' in f.cli(p, 'CLUSTER', 'INFO') for p in nodes))
     scope, other = '{tenant}:api', '{other}:api'
