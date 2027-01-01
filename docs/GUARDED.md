@@ -84,12 +84,14 @@ write, at least one deadline exists and exceeds the recorded Redis timestamp;
 a zero count corresponds to no quota deadline and a zero block deadline to no
 block. The count is capped at limit. The canonical value is at most 64 bytes.
 
-On Redis/Valkey versions that support PEXPIRETIME (Redis 7+), one atomic Lua operation reads the value, obtains Redis TIME, validates
+On Redis/Valkey versions that support PEXPIRETIME (Redis 7+), one atomic Lua operation obtains Redis TIME, checks STRLEN before reading a value (rejecting an oversized corrupted string without materializing it), validates
 all persisted fields and the exact expected PEXPIRETIME, and conditionally writes the
 whole validated state using one SET PXAT to the larger active deadline. The
 later deadline may keep a record with a logically expired earlier component;
 that component is treated as absent immediately, while peeks and denials do not
-rewrite it. A quota window that expires before a block does not reopen access;
+rewrite it. The logical expiry boundary is inclusive: at a component's exact
+deadline it has expired, even if Redis momentarily retains the key until the
+next millisecond. A quota window that expires before a block does not reopen access;
 a block expiring before a quota window does not erase charged points. Because
 the two deadlines are independent, their max (not their sum) bounds live key
 retention at 24h from a write. Every mutation validates before writing.
@@ -113,8 +115,8 @@ The application owns authentication, scope, policy selection and authority to
 apply penalty, block or reset (e.g. a separate authenticated internal control
 plane). No HTTP admin routes or automatic penalties are supplied. Use separate
 authenticated Redis credentials, verified TLS and narrow exact key ACLs.
-Runtime admission requires EVALSHA/EVAL, GET/PEXPIRETIME/TIME/SET on the exact guarded
-key; read-only observer uses EVALSHA_RO/EVAL_RO, GET/PEXPIRETIME/TIME with read
+Runtime admission requires EVALSHA/EVAL, STRLEN/GET/PEXPIRETIME/TIME/SET on the exact guarded
+key; read-only observer uses EVALSHA_RO/EVAL_RO, STRLEN/GET/PEXPIRETIME/TIME with read
 rights and no SET/DEL, and a reset operator may use narrowly scoped DEL.
 Penalty/block operators need the same guarded write commands as admission.
 

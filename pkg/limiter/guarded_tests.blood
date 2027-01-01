@@ -134,6 +134,11 @@ test "guarded malformed state, future timestamps, wrong expiry and wrong type fa
             assert (try block_guarded(mut c, scope, "actor", policy, 100)) == .Err(Error.InvalidState)
             assert c.get_str(key)? == .Some(raw.clone())
         }
+        let oversized = "0123456789012345678901234567890123456789012345678901234567890123456789"
+        let _ = c.cmd_strs(["SET", key.clone(), oversized.clone(), "PX", "60000"])?
+        assert (try peek_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        assert (try consume_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        assert c.get_str(key)? == .Some(oversized)
         c.set(key, saved)?
         assert (try peek_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
         let _ = c.cmd_strs(["SET", key.clone(), saved, "PX", "200"])?
@@ -157,7 +162,7 @@ test "guarded observer can only peek and cannot mutate with read-only Redis ACL"
         let policy = FixedPolicy { limit: 5, window_ms: 60_000 }
         let key = guarded_key(scope, "actor", policy)?
         let user = "guarded-observer-$scope"
-        let _ = owner.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "(+eval_ro +evalsha_ro +get +pexpiretime +time %R~$key)"])?
+        let _ = owner.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "(+eval_ro +evalsha_ro +strlen +get +pexpiretime +time %R~$key)"])?
         let _ = observer.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
         assert peek_guarded(mut observer, scope, "actor", policy, 1)?.quota.eligible
         assert owner.pttl(key)? == -2
@@ -169,5 +174,67 @@ test "guarded observer can only peek and cannot mutate with read-only Redis ACL"
         assert consume_guarded(mut owner, scope, "actor", policy, 1)?.quota.allowed
         assert peek_guarded(mut observer, scope, "actor", policy, 1)?.quota.remaining == 4
         let _ = owner.cmd_strs(["ACL", "DELUSER", user])?
+    }
+}
+
+@tag("integration")
+test "guarded real datastore exact physical expiry boundary is logically expired" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = FixedPolicy { limit: 10, window_ms: 8 }
+        let key = guarded_key(scope, "boundary", policy)?
+        // Seed a valid historical state using actual Redis TIME and PXAT.
+        // Setting an expiry directly at now may delete the key immediately,
+        // so observe a naturally reached equality on a later real call.
+        let seed = """
+local t=redis.call('TIME')
+local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+local expiry=now+8
+local raw
+if ARGV[1]=='fixed' then
+  raw=string.format('%.0f:1:%.0f:0',now,expiry)
+else
+  raw=string.format('%.0f:0:0:%.0f',now,expiry)
+end
+redis.call('SET',KEYS[1],raw,'PXAT',expiry)
+return expiry
+"""
+        // The guard executes the exact production Lua source only when real
+        // Redis TIME == PEXPIRETIME and GET still observes the physical key.
+        // No fake clock, replacement state in the operation, or mocked reply.
+        let witness = """
+local t=redis.call('TIME')
+local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+local expiry=redis.call('PEXPIRETIME',KEYS[1])
+if expiry<0 then return {-2} end
+if expiry~=now then return {-3} end
+if not redis.call('GET',KEYS[1]) then return {-2} end
+"""
+        let script = "$witness\n$GUARDED"
+        for kind in ["fixed", "block"] {
+            let witnessed = false
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            for _ in 0..128 {
+                if std.sys.Clock.now() >= deadline { break }
+                let _ = c.eval(seed, [key.clone()], [kind.clone()])?
+                let trial = std.sys.Clock.now() + 30_000_000
+                while std.sys.Clock.now() < trial {
+                    let reply = c.cmd_strs(["EVAL_RO", script.clone(), "1", key.clone(), "peek", "10", "8", "1"])?
+                    if reply == .Array([.Int(-2)]) { break }
+                    if reply != .Array([.Int(-3)]) {
+                        let actual = decode_guarded_reply(reply, policy, 1, .Peek)?
+                        assert actual.eligible && actual.state == GuardedState { remaining: 10, window_reset_ms: 0, blocked_ms: 0 } && actual.retry_ms == 0
+                        witnessed = true
+                        break
+                    }
+                }
+                if witnessed { break }
+            }
+            assert witnessed
+        }
+        let _ = reset_guarded(mut c, scope, "boundary", policy)?
     }
 }

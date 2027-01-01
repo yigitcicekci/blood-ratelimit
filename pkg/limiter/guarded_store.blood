@@ -24,10 +24,11 @@ local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 local day = 86400000
 -- Preserve exact integer arithmetic for deadlines.
 if now <= 0 or now > 9007199254740991 - day then return {-1} end
+-- Reject an oversized corrupted value before materializing it in Lua.
+if redis.call('STRLEN', KEYS[1]) > 64 then return {-1} end
 local value = redis.call('GET', KEYS[1])
 local count, window_end, blocked_end = 0, 0, 0
 if value then
-  if #value > 64 then return {-1} end
   local ls, cs, ws, bs = string.match(value, '^(%d+):(%d+):(%d+):(%d+)$')
   if not ls then return {-1} end
   local last = tonumber(ls)
@@ -42,7 +43,9 @@ if value then
   end
   local expiry = math.max(window_end, blocked_end)
   local expiry_at = redis.call('PEXPIRETIME', KEYS[1])
-  if expiry <= now or expiry_at ~= expiry then return {-1} end
+  -- Redis/Valkey may retain a key at its exact expiry millisecond.
+  -- Validate the deadline, then treat components ending now as expired.
+  if expiry < now or expiry_at ~= expiry then return {-1} end
   -- Logical expiry does not perform writes: denials and peeks preserve bytes.
   if window_end <= now then count, window_end = 0, 0 end
   if blocked_end <= now then blocked_end = 0 end
@@ -82,7 +85,7 @@ end
 return {eligible, limit - count, math.max(0, window_end - now), math.max(0, blocked_end - now), retry}
 """
 
-priv const GUARDED_SHA: str = "8d10b73af2fb1906c0a6ff8a6d57586b1f625eda"
+priv const GUARDED_SHA: str = "c0bc66b218cb97ae9e27c4599ad44033e39a79e9"
 
 priv fn guarded_transition(mut client: redis.Client, move key: str, policy: FixedPolicy, argument: u64, operation: GuardedOperation) -> GuardedResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let name = match operation {
