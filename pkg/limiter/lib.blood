@@ -8,6 +8,22 @@ pub struct Decision {
 }
 
 @derive(Copy, Eq, Show)
+pub struct QuotaDecision {
+    pub allowed: bool,
+    pub remaining: u64,
+    pub reset_ms: u64,
+    pub retry_after_ms: u64,
+}
+
+/// Rational rate: tokens renewed per period_ms, with a burst in whole tokens.
+@derive(Copy, Eq, Show)
+pub struct RatePolicy {
+    pub tokens: u64,
+    pub period_ms: u64,
+    pub burst: u64,
+}
+
+@derive(Copy, Eq, Show)
 pub enum Error {
     InvalidPolicy,
     InvalidIdentity,
@@ -15,14 +31,52 @@ pub enum Error {
     InvalidState,
 }
 
-/// Scope and identity are bounded, opaque identifiers, not credentials or raw personal data.
+/// Compatible with v0.0.1; shares the existing fixed-window counter.
 pub fn consume(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64) -> Decision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
-    if limit == 0 || limit > 1_000_000_000 || window_ms == 0 || window_ms > 86_400_000 {
+    let decision = consume_weighted(mut client, scope, identity, limit, window_ms, 1)?
+    Decision { allowed: decision.allowed, remaining: decision.remaining, reset_ms: decision.reset_ms }
+}
+
+/// Scope and identity are bounded, opaque identifiers, not credentials or raw personal data.
+pub fn consume_weighted(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if limit == 0 || limit > 1_000_000_000 || window_ms == 0 || window_ms > 86_400_000 || weight == 0 || weight > limit {
         fail .InvalidPolicy
     }
+    validate_identity(scope, identity)?
+    let key = "blood-rl:v1:${scope.len()}:$scope:$limit:$window_ms:$identity"
+    consume_key(mut client, move key, limit, window_ms, weight)?
+}
+
+/// Distributed continuous token bucket (GCRA-equivalent virtual debt).
+/// Uses Redis TIME in milliseconds and exact bounded integer arithmetic.
+pub fn consume_rate(mut client: redis.Client, scope: str, identity: str, policy: RatePolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    validate_rate(policy, weight)?
+    validate_identity(scope, identity)?
+    let key = "blood-rl:v2:rate:${scope.len()}:$scope:${policy.tokens}:${policy.period_ms}:${policy.burst}:$identity"
+    consume_rate_key(mut client, move key, policy, weight)?
+}
+
+priv fn validate_identity(scope: str, identity: str) fails { Error } {
     if scope.is_empty() || scope.len() > 64 || identity.is_empty() || identity.len() > 128 {
         fail .InvalidIdentity
     }
-    let key = "blood-rl:v1:${scope.len()}:$scope:$limit:$window_ms:$identity"
-    consume_key(mut client, move key, limit, window_ms)?
+}
+
+priv fn validate_rate(policy: RatePolicy, weight: u64) fails { Error } {
+    if policy.tokens == 0 || policy.tokens > 1_000_000 || policy.period_ms == 0 || policy.period_ms > 86_400_000 || policy.burst == 0 || policy.burst > 1_000_000 || weight == 0 || weight > policy.burst {
+        fail .InvalidPolicy
+    }
+    // With bounded operands, products are below 2^53. Full refill is at most one day.
+    if policy.burst * policy.period_ms > policy.tokens * 86_400_000 {
+        fail .InvalidPolicy
+    }
+}
+
+test "rate policies have bounded exact arithmetic and retention" {
+    let good = RatePolicy { tokens: 1_000_000, period_ms: 86_400_000, burst: 1_000_000 }
+    validate_rate(good, 1_000_000)?
+    let bad = RatePolicy { tokens: 1, period_ms: 86_400_000, burst: 2 }
+    assert (try validate_rate(bad, 1)).is_err()
+    assert (try validate_rate(good, 0)).is_err()
+    assert (try validate_rate(good, 1_000_001)).is_err()
 }

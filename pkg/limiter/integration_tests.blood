@@ -81,3 +81,136 @@ test "real disconnected Redis client fails closed" {
         assert decision == .Err(Error.Unavailable)
     }
 }
+
+@tag("integration")
+test "weighted fixed-window admission shares legacy counters" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let a = consume_weighted(mut c, scope, "subject", 10, 10_000, 7)?
+        let b = consume(mut c, scope, "subject", 10, 10_000)?
+        let d = consume_weighted(mut c, scope, "subject", 10, 10_000, 3)?
+        assert a.allowed && a.remaining == 3
+        assert b.allowed && b.remaining == 2
+        assert !d.allowed && d.remaining == 2 && d.retry_after_ms == d.reset_ms
+        let e = consume_weighted(mut c, scope, "subject", 10, 10_000, 2)?
+        assert e.allowed && e.remaining == 0
+        assert (try consume_weighted(mut c, scope, "subject", 10, 10_000, 11)).is_err()
+    }
+}
+
+@tag("integration")
+test "distributed rate budget preserves weighted capacity and rejected state" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let a = redis.Client.connect_url(url)?
+        defer a.close()
+        let b = redis.Client.connect_url(url)?
+        defer b.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = RatePolicy { tokens: 1, period_ms: 10_000, burst: 4 }
+        let key = "blood-rl:v2:rate:${scope.len()}:$scope:1:10000:4:opaque"
+        let first = consume_rate(mut a, scope, "opaque", policy, 3)?
+        assert first.allowed && first.remaining == 1 && first.reset_ms == 30_000
+        let before = a.get_str(key)?
+        let denied = consume_rate(mut b, scope, "opaque", policy, 2)?
+        let after = b.get_str(key)?
+        assert !denied.allowed && denied.remaining == 1 && denied.retry_after_ms > 0 && denied.retry_after_ms <= 10_000
+        assert before == after
+        let last = consume_rate(mut a, scope, "opaque", policy, 1)?
+        assert last.allowed && last.remaining == 0
+    }
+}
+
+@tag("integration")
+test "distributed rate budget refills and expires on real Redis server time" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = RatePolicy { tokens: 1, period_ms: 500, burst: 2 }
+        let first = consume_rate(mut c, scope, "subject", policy, 2)?
+        assert first.allowed && first.remaining == 0
+        let second = consume_rate(mut c, scope, "subject", policy, 1)?
+        assert !second.allowed && second.retry_after_ms <= 500
+        let key = "blood-rl:v2:rate:${scope.len()}:$scope:1:500:2:subject"
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while c.pttl(key)? > 500 && std.sys.Clock.now() < deadline {
+        }
+        let fresh = consume_rate(mut c, scope, "subject", policy, 1)?
+        assert fresh.allowed
+        let final_deadline = std.sys.Clock.now() + 3_000_000_000
+        while c.pttl(key)? >= 0 && std.sys.Clock.now() < final_deadline {
+        }
+        assert c.pttl(key)? == -2
+        assert consume_rate(mut c, scope, "subject", policy, 2)?.allowed
+    }
+}
+
+@tag("integration")
+test "distributed rate budget fails closed on future timestamps and missing TTL" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = RatePolicy { tokens: 1, period_ms: 10_000, burst: 2 }
+        let key = "blood-rl:v2:rate:${scope.len()}:$scope:1:10000:2:subject"
+        c.set_ex(key, "10000:9007199254740990", 10)?
+        let future = try consume_rate(mut c, scope, "subject", policy, 1)
+        assert future == .Err(Error.InvalidState)
+        c.set(key, "10000:1")?
+        let missing_expiry = try consume_rate(mut c, scope, "subject", policy, 1)
+        assert missing_expiry == .Err(Error.InvalidState)
+        let _ = c.del(key)?
+    }
+}
+
+@tag("integration")
+test "generated weighted sequences agree with independent burst model" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let root = std.Uuid.text(std.Uuid.v4()?)
+        // A full token refills only after 60 seconds; each short sequence
+        // is compared against a simple integer-credit reference, not the Lua transition.
+        let policy = RatePolicy { tokens: 1, period_ms: 60_000, burst: 8 }
+        for case_id in 0..16 {
+            let scope = "$root-$case_id"
+            let remaining = 8u64
+            let started = std.sys.Clock.now()
+            for step in 0..12 {
+                let weight = (case_id * 3 + step * 5 + case_id * step) % 8 + 1
+                let allowed = weight <= remaining
+                if allowed { remaining -= weight }
+                let fixed = consume_weighted(mut c, scope, "generated", 8, 60_000, weight)?
+                let smooth = consume_rate(mut c, scope, "generated", policy, weight)?
+                assert fixed.allowed == allowed && fixed.remaining == remaining
+                assert smooth.allowed == allowed && smooth.remaining == remaining
+            }
+            assert std.sys.Clock.now() - started < 60_000_000_000
+        }
+    }
+}
+
+@tag("integration")
+test "distributed rate budget rejects externally shortened debt TTL" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 }
+        let key = "blood-rl:v2:rate:${scope.len()}:$scope:1:60000:10:subject"
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);return redis.call('SET',KEYS[1],string.format('600000:%.0f',now),'PX',10000)", [key.clone()], [])?
+        let malformed = try consume_rate(mut c, scope, "subject", policy, 1)
+        assert malformed == .Err(Error.InvalidState)
+        let ttl = c.pttl(key)?
+        assert ttl > 0 && ttl <= 10000
+        let _ = c.del(key)?
+    }
+}

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Runs real plaintext and TLS tests on freshly started disposable servers.
+set -euo pipefail
+: "${REDIS_SERVER:?absolute path to TLS-enabled redis-server or valkey-server}"
+: "${REDIS_CLI:?absolute path to redis-cli or valkey-cli}"
+export BLOOD_NO_VERDICT_CACHE=1
+export BLOOD_RATELIMIT_REDIS_URL=redis://127.0.0.1:16379/0
+tmp="$(mktemp -d)"
+pid=""
+cleanup() {
+  if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+# Refuse to run integration checks against any pre-existing server at the fixture port.
+if "$REDIS_CLI" -h 127.0.0.1 -p 16379 ping 2>/dev/null | grep -qx PONG; then
+  echo "Test Redis port is occupied"; exit 1
+fi
+"$REDIS_SERVER" --bind 127.0.0.1 --protected-mode yes --port 16379 --save "" --appendonly no --dir "$tmp" >"$tmp/server.log" 2>&1 &
+pid=$!
+ready=0
+for _ in $(seq 1 100); do
+  kill -0 "$pid" 2>/dev/null || { cat "$tmp/server.log"; exit 1; }
+  if "$REDIS_CLI" -h 127.0.0.1 -p 16379 INFO server 2>/dev/null | tr -d '\r' | grep -qx "process_id:$pid"; then ready=1; break; fi
+  sleep 0.1
+done
+[[ "$ready" == 1 ]] || { cat "$tmp/server.log"; exit 1; }
+export BLOOD_DEMO_SCOPE="native-test-$$"
+blood test --engine native --frozen
+python3 scripts/multiprocess.py --binary build/load-probe --redis-cli "$REDIS_CLI"
+HTTP_DEMO="$PWD/build/http-demo" REDIS_PID="$pid" bash scripts/http-integration.sh
+wait "$pid" || true
+pid=""
+TLS_PROBE="$PWD/build/tls-probe" bash scripts/tls-integration.sh

@@ -1,57 +1,120 @@
 namespace blood_ratelimit
 
-/// Exactly one Redis operation; the Lua script also owns the counter and TTL invariants.
+/// One atomic Redis transition. Existing fixed-window keys and v0.0.1 counters are preserved.
 priv const CONSUME: str = """
 local limit = tonumber(ARGV[1])
 local window = tonumber(ARGV[2])
+local weight = tonumber(ARGV[3])
 local value = redis.call('GET', KEYS[1])
 if not value then
-  redis.call('SET', KEYS[1], '1', 'PX', window)
-  return {1, limit - 1, window}
+  redis.call('SET', KEYS[1], ARGV[3], 'PX', window)
+  return {1, limit - weight, window, 0}
 end
 local count = tonumber(value)
 local ttl = redis.call('PTTL', KEYS[1])
-if not count or count < 1 or count > limit or tostring(count) ~= value or ttl < 0 or ttl > window then
-  return {-1, 0, 0}
+if not count or count < 1 or count > limit or string.format('%.0f', count) ~= value or ttl < 0 or ttl > window then
+  return {-1, 0, 0, 0}
 end
-if count == limit then
-  return {0, 0, ttl}
+if weight > limit - count then
+  return {0, limit - count, ttl, ttl}
 end
-redis.call('INCR', KEYS[1])
-return {1, limit - count - 1, ttl}
+redis.call('INCRBY', KEYS[1], weight)
+return {1, limit - count - weight, ttl, 0}
 """
 
-priv fn consume_key(mut client: redis.Client, move key: str, limit: u64, window_ms: u64) -> Decision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
-    let reply = client.eval(CONSUME, [key], ["$limit", "$window_ms"]) catch { _ => fail .Unavailable }
-    parse_reply(reply, limit, window_ms)?
+/// Debt in token-period units, timestamp in Redis milliseconds. GCRA virtual arrival
+/// time and a continuously replenished token bucket are equivalent in this representation.
+/// Rejected charges do not mutate the state. Corrupt or rolled-back clocks fail closed.
+priv const CONSUME_RATE: str = """
+local rate = tonumber(ARGV[1])
+local period = tonumber(ARGV[2])
+local burst = tonumber(ARGV[3])
+local weight = tonumber(ARGV[4])
+local capacity = burst * period
+local charge = weight * period
+local max_ttl = math.ceil(capacity / rate)
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+if now < 0 or now > 9007199254740991 then return {-1, 0, 0, 0} end
+local value = redis.call('GET', KEYS[1])
+local debt = 0
+if value then
+  local stored_debt, stored_time = string.match(value, '^(%d+):(%d+)$')
+  if not stored_debt or not stored_time then return {-1, 0, 0, 0} end
+  debt = tonumber(stored_debt)
+  local previous = tonumber(stored_time)
+  local ttl = redis.call('PTTL', KEYS[1])
+  if not debt or not previous or debt < 1 or debt > capacity or previous < 0 or previous > now or
+      string.format('%.0f', debt) ~= stored_debt or string.format('%.0f', previous) ~= stored_time or
+      ttl < 0 or ttl > max_ttl then
+    return {-1, 0, 0, 0}
+  end
+  local elapsed = now - previous
+  local expected_ttl = math.max(0, math.ceil(debt / rate) - elapsed)
+  -- An externally shortened/extended TTL is inconsistent with the stored debt.
+  -- Tolerate one millisecond for timestamp sampling at a server boundary.
+  if math.abs(ttl - expected_ttl) > 1 then return {-1, 0, 0, 0} end
+  if elapsed >= math.ceil(debt / rate) then
+    debt = 0
+  else
+    -- elapsed is now bounded by the one-day refill horizon; integer product is exact.
+    debt = debt - elapsed * rate
+  end
+end
+if charge > capacity - debt then
+  return {0, math.floor((capacity - debt) / period), math.ceil(debt / rate), math.ceil((debt + charge - capacity) / rate)}
+end
+debt = debt + charge
+local reset = math.ceil(debt / rate)
+redis.call('SET', KEYS[1], string.format('%.0f:%.0f', debt, now), 'PX', reset)
+return {1, math.floor((capacity - debt) / period), reset, 0}
+"""
+
+priv fn consume_key(mut client: redis.Client, move key: str, limit: u64, window_ms: u64, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = client.eval(CONSUME, [key], ["$limit", "$window_ms", "$weight"]) catch { _ => fail .Unavailable }
+    parse_reply(reply, limit, window_ms, weight)?
 }
 
-priv fn parse_reply(reply: redis.Value, limit: u64, window_ms: u64) -> Decision fails { Error } {
+priv fn consume_rate_key(mut client: redis.Client, move key: str, policy: RatePolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = client.eval(CONSUME_RATE, [key], ["${policy.tokens}", "${policy.period_ms}", "${policy.burst}", "$weight"]) catch { _ => fail .Unavailable }
+    let max_ttl = (policy.burst * policy.period_ms + policy.tokens - 1) / policy.tokens
+    let decision = parse_reply(reply, policy.burst, max_ttl, weight)?
+    if decision.reset_ms == 0 || (!decision.allowed && decision.retry_after_ms == 0) {
+        fail .InvalidState
+    }
+    decision
+}
+
+priv fn parse_reply(reply: redis.Value, limit: u64, window_ms: u64, weight: u64) -> QuotaDecision fails { Error } {
     let .Array(values) = reply else { fail .InvalidState }
-    if values.len() != 3 { fail .InvalidState }
+    if values.len() != 4 { fail .InvalidState }
     let .Int(allowed) = values[0] else { fail .InvalidState }
     let .Int(remaining) = values[1] else { fail .InvalidState }
     let .Int(reset_ms) = values[2] else { fail .InvalidState }
-    if (allowed != 0 && allowed != 1) || remaining < 0 || reset_ms < 0 {
+    let .Int(retry_after_ms) = values[3] else { fail .InvalidState }
+    if (allowed != 0 && allowed != 1) || remaining < 0 || reset_ms < 0 || retry_after_ms < 0 {
         fail .InvalidState
     }
     let rem = remaining.to_u64()
     let reset = reset_ms.to_u64()
-    if rem >= limit || reset > window_ms || (allowed == 0 && rem != 0) {
+    let retry = retry_after_ms.to_u64()
+    if reset > window_ms || (allowed == 1 && (rem > limit - weight || retry != 0)) || (allowed == 0 && (rem >= weight || retry > reset)) {
         fail .InvalidState
     }
-    Decision { allowed: allowed == 1, remaining: rem, reset_ms: reset }
+    QuotaDecision { allowed: allowed == 1, remaining: rem, reset_ms: reset, retry_after_ms: retry }
 }
 
 test "repository rejects malformed and invalid-state replies" {
-    let bad: redis.Value = .Array([.Int(-1), .Int(0), .Int(0)])
-    let outcome = try parse_reply(bad, 10, 1000)
+    let bad: redis.Value = .Array([.Int(-1), .Int(0), .Int(0), .Int(0)])
+    let outcome = try parse_reply(bad, 10, 1000, 1)
     assert outcome.is_err()
 }
 
-test "repository parses accepted and denied replies" {
-    let a: redis.Value = .Array([.Int(1), .Int(9), .Int(1000)])
-    let d: redis.Value = .Array([.Int(0), .Int(0), .Int(500)])
-    assert parse_reply(a, 10, 1000)? == Decision { allowed: true, remaining: 9, reset_ms: 1000 }
-    assert parse_reply(d, 10, 1000)? == Decision { allowed: false, remaining: 0, reset_ms: 500 }
+test "repository parses accepted and weighted denied replies" {
+    let a: redis.Value = .Array([.Int(1), .Int(7), .Int(1000), .Int(0)])
+    let d: redis.Value = .Array([.Int(0), .Int(2), .Int(500), .Int(100)])
+    assert parse_reply(a, 10, 1000, 3)? == QuotaDecision { allowed: true, remaining: 7, reset_ms: 1000, retry_after_ms: 0 }
+    assert parse_reply(d, 10, 1000, 3)? == QuotaDecision { allowed: false, remaining: 2, reset_ms: 500, retry_after_ms: 100 }
+    let bogus: redis.Value = .Array([.Int(0), .Int(3), .Int(500), .Int(100)])
+    assert (try parse_reply(bogus, 10, 1000, 3)).is_err()
 }

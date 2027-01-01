@@ -1,45 +1,81 @@
-# blood-ratelimit (experimental prototype)
+# blood-ratelimit (experimental)
 
-Redis-backed, fixed-window request budgets for the Blood language. This prototype uses the official Blood Redis client and an atomic Lua operation; multiple processes share one counter. It is not yet a published package or a production-ready release.
+Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.2.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
 
-## Requirements
+## Packages
 
-- Blood 0.0.30, a supported Clang compiler (19.1.7 tested).
-- Redis or Valkey, standalone, disposable test instance. Never run integration tests against production.
-- Python 3 and a Redis-compatible CLI for the optional multi-process integration harness.
+- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt) and verified TLS connection construction.
+- `blood_ratelimit_http` (`pkg/http_adapter`): optional HTTP response adapter backed by Blood's official HTTP package. The core does not depend on HTTP or a native TLS provider.
+
+## Install from Git
+
+In a standalone Blood project, pin a reviewed commit (or release tag after it exists) rather than an unbounded branch. For example, the core package can be previewed without modifying the consumer:
+
+```sh
+# Set REV to the full Git commit SHA you intend to install.
+blood pkg add https://github.com/yigitcicekci/blood-ratelimit.git --name=blood_ratelimit --path=pkg/limiter --rev="$REV" --dry-run
+# Optional HTTP package resolves the core at the same immutable commit.
+blood pkg add https://github.com/yigitcicekci/blood-ratelimit.git --name=blood_ratelimit_http --path=pkg/http_adapter --rev="$REV" --dry-run
+```
+
+Grant only the explicitly listed capabilities on your consumer's manifest; then add the package, lock dependencies and run `blood check --frozen`. Both package names must be explicit because the directory names differ. A consumer that names core types when calling the HTTP adapter declares both packages directly, at the same revision (Blood enforces direct dependency visibility). See the [standalone consumer smoke test](scripts/consumer-smoke.sh) for the tested dependency/grant manifests. The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
 
 ## API
 
-`blood_ratelimit.consume(mut client, scope, identity, limit, window_ms)` returns a typed `Decision { allowed, remaining, reset_ms }` or an error. The caller owns the connection and chooses the TLS provider. `scope` must be a stable policy namespace; `identity` must be an opaque, bounded actor identifier, not a secret, raw IP address, or direct personal identifier.
+```blood
+// Existing v0.0.1 entry point: allowed, remaining, reset_ms.
+let decision = blood_ratelimit.consume(mut client, "login", opaque_actor, 10, 60_000)?
 
-- Window starts on the first admitted request. Expiration is Redis server time. Denials do not update the count or expiry.
-- Limit: 1–1,000,000,000; duration: 1–86,400,000 ms. Scope: 1–64 bytes; identity: 1–128 bytes.
-- A change to quota/duration creates a distinct key and thus a fresh budget. Roll out policy changes deliberately.
-- A malformed or non-expiring existing counter is rejected. Connection loss or ambiguous write returns Unavailable; do not automatically retry a mutation.
-- Standalone Redis only for this prototype. A lost or evicted counter can restart the window. For strict budgets, use a dedicated noeviction instance, reliable persistence, operational monitoring and fail-closed recovery procedures. Failover, cluster routing, distributed monotonicity, and multi-key guarantees have not been established.
-- Fixed windows may allow bursts near rollover. GCRA and multi-policy atomic decisions are future work.
-- TLS usage is delegated to the application's explicitly chosen provider. Native TLS integration is not verified yet; the current examples are local plaintext only. Blood itself is pre-alpha.
+// Each request may atomically spend more than one token. Same fixed-window key.
+let weighted = blood_ratelimit.consume_weighted(mut client, "login", opaque_actor, 10, 60_000, 3)?
 
-## Test and build
-
-Start a **disposable local** Redis instance on port 16379; for example:
-
-```sh
-docker run --rm -p 127.0.0.1:16379:6379 redis:7.4.12
+// GCRA-equivalent continuous token bucket: 10 tokens per second, burst 20.
+let policy = blood_ratelimit.RatePolicy { tokens: 10, period_ms: 1000, burst: 20 }
+let smooth = blood_ratelimit.consume_rate(mut client, "search", opaque_actor, policy, 4)?
 ```
 
-Then:
+API excerpts assume a caller-managed `redis.Client`, an explicitly supplied `tls.Tls` service, and an opaque actor identifier (not a credential or a raw IP/user ID). See the tested native examples for full source and manifests.
+
+The weighted and continuous APIs return `QuotaDecision { allowed, remaining, reset_ms, retry_after_ms }`. Reset is **relative**, not a Unix timestamp. For smooth budgets it is time to refill fully; retry time is time until the requested weight fits. Denials do not write or extend expiry. A 0 ms fixed-window denial is possible at the expiry boundary; HTTP rounds Retry-After upward, with minimum 1 second.
+
+### Policy and storage semantics
+
+- Fixed windows begin at the first admitted request, preserve the v1 key/counter layout, and automatically expire.
+- The rate budget uses a GCRA-equivalent virtual debt: each token costs `period_ms` integer units; Redis server time decays debt by `tokens` units per millisecond. This is mathematically equivalent to a continuously replenished token bucket at millisecond resolution. One engine, no duplicate token-bucket/GCRA code or floating-point state. It uses a separate versioned key.
+- Weights are positive and cannot exceed the fixed limit or configured burst. Fixed limit <=1e9, period/window <=86,400,000 ms. Continuous rate and burst <=1e6; the full refill horizon is at most one day. All intermediate integer values are within the exact integer range of Redis's Lua numbers.
+- Scope (1–64 bytes) and opaque identity (1–128 bytes) are caller-provided bounded identifiers. Different policies are isolated. A policy configuration change intentionally creates a new budget. Deploy a change deliberately; never trust an arbitrary client-provided scope or weight.
+- Existing malformed counters, missing expiry, inconsistent smooth-budget TTL, future stored timestamps (clock rollback), and unexpected protocol replies fail closed while the state still exists. The fixed-window v1 counter alone cannot detect a manually shortened live TTL; expiry or missing state still cannot be distinguished from a legitimate fresh window. I/O error or ambiguous write returns `Unavailable`; do not automatically replay a mutation.
+- Redis is the authority. There is no SQL or local-memory fallback. Eviction/loss of committed state may restart a budget; fixed-window boundaries and upstream server clock jumps have documented limitations. Use dedicated noeviction capacity and explicit recovery policy for strict limits. Sentinel, Cluster, failover/partition correctness, eviction safety and exact global guarantees are **not** claimed.
+
+### TLS and bounded timeouts
+
+`connect_verified(config, move roots)` refuses plaintext mode, empty CA trust stores, and zero or >60-second connect/read/write timeouts. These are individual I/O deadline settings, not an end-to-end wall-clock bound: DNS resolution and caller-supplied services have their own behavior. Use the upstream AWS-LC backend explicitly at the application's root. See [TLS probe](examples/tls-probe) and the upstream TLS documentation; Blood's wrapper is pre-alpha and not independently audited. The library does not ship custom cryptography, modify system trust stores or permit insecure fallbacks.
+
+### Optional HTTP adapter
+
+`blood_ratelimit_http.rejection(try consume_weighted(...))` returns an optional early HTTP response: 429 with Retry-After and relative quota headers, or generic 503 on failure. Only `.None` permits the protected handler. `with_quota` attaches safe informational headers and `Cache-Control: no-store`; it does not authenticate requests or choose user IDs. The runnable [loopback HTTP example](examples/http-demo) uses a configured demo identity, not untrusted request headers, and is not a production server.
+
+## Run local verification
+
+Prerequisites: Blood 0.0.30, supported Clang (19.1.7 tested), Python 3, OpenSSL, curl, and a TLS-enabled Redis or Valkey server/CLI. On Linux:
 
 ```sh
 blood pkg fetch
 blood check --frozen
 blood lint --frozen
-BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen
 mkdir -p build
 blood build load_probe.main --release -o build/load-probe --frozen
-python3 scripts/multiprocess.py --binary build/load-probe --redis-cli redis-cli
+blood build http_demo.main --release -o build/http-demo --frozen
+# The first TLS build fetches the upstream archive with its pinned SHA-256.
+blood build tls_probe.main --release -o build/tls-probe
+blood build tls_probe.main --release -o build/tls-probe --frozen
+REDIS_SERVER="$(command -v redis-server)" REDIS_CLI="$(command -v redis-cli)" bash scripts/verify-integration.sh
 ```
 
-The harness starts 20 and 100 native processes (five requests each), uses a fresh namespace per trial, and checks the actual Redis counter after each run. It reports end-to-end process duration, not isolated Redis latency or production throughput. The integration test URL defaults to 127.0.0.1:16379; override it via BLOOD_RATELIMIT_REDIS_URL only for dedicated test instances. CLIENT KILL targets the test's own connection.
+Use the corresponding `valkey-server` and `valkey-cli` paths for Valkey. The harness owns fresh loopback servers, verifies their process IDs, uses ephemeral test certificates, tests native HTTP sockets and stops the disposable server to exercise 503. Do not run the integration suite against live services.
 
-See [roadmap](docs/ROADMAP.md) for release gates.
+GitHub CI uses pinned compiler/archive checksums and separate real Redis and Valkey jobs. See the [roadmap](docs/ROADMAP.md) and [verification](docs/VERIFICATION.md).
+
+## License
+
+MIT.

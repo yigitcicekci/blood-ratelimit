@@ -1,17 +1,32 @@
 namespace load_probe
 
+@derive(std.Json)
+priv struct Report { allowed: u64, latencies_ns: Vec<u64> }
+
 pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError } {
     provide { std.sys.Host, tls.Disabled } {
         let args = std.os.args()
-        if args.len() != 2 { return 2 }
+        if args.len() != 3 { return 2 }
+        let mode = args[2]
         let c = redis.Client.connect_url(args[0])?
         defer c.close()
         let allowed = 0u64
+        let latencies: Vec<u64> = []
+        let policy = blood_ratelimit.RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 }
         for i in 0..5 {
-            let decision = blood_ratelimit.consume(mut c, args[1], "same", 10, 60_000)?
-            if decision.allowed { allowed += 1 }
+            let start = std.sys.Clock.now()
+            let grant = match mode {
+                "fixed" => blood_ratelimit.consume(mut c, args[1], "same", 10, 60_000)?.allowed,
+                "weighted" => blood_ratelimit.consume_weighted(mut c, args[1], "same", 10, 60_000, 3)?.allowed,
+                "rate" => blood_ratelimit.consume_rate(mut c, args[1], "same", policy, 1)?.allowed,
+                "weighted-rate" => blood_ratelimit.consume_rate(mut c, args[1], "same", policy, 3)?.allowed,
+                _ => return 2,
+            }
+            latencies.push(std.sys.Clock.now() - start)
+            if grant { allowed += 1 }
         }
-        std.sys.Stdio.write_out("$allowed\n")?
+        let report = Report { allowed: allowed, latencies_ns: latencies }
+        std.sys.Stdio.write_out(std.json.encode(report))?
         0
     }
 }

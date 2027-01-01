@@ -1,0 +1,15 @@
+namespace http_demo
+
+@tag("integration")
+test "HTTP router gates real Redis with protected handler and Retry-After" {
+    provide { std.sys.Host, tls.Disabled, DemoApp } {
+        let first = http.call_req(http.TestReq.get("/limited"))
+        let denied = http.call_req(http.TestReq.get("/limited"))
+        assert first.status == 200
+        assert first.header("X-RateLimit-Remaining") == .Some("0")
+        assert first.body_text()? == "protected handler ran"
+        assert denied.status == 429
+        assert denied.header("Retry-After").is_some()
+        assert denied.body_text()?.contains("RATE_LIMITED")
+    }
+}

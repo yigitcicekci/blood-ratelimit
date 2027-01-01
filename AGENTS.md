@@ -6,3 +6,5 @@ Read Blood's version-matched official skill before edits. Keep the library nativ
 - Never claim exactly-once, failover-safe or production-grade guarantees. Do not log secrets or raw user identifiers.
 - Unit tests must exercise real outcomes; integration tests must use disposable real Redis or Valkey instances. Run blood check --frozen, blood lint --frozen, and native tests with BLOOD_NO_VERDICT_CACHE=1.
 - Follow modular-backend principles where applicable; avoid NestJS-specific scaffolding, speculative interfaces, unnecessary dependencies and duplicate implementations.
+
+- Before any PR merge, run independent sub-agent reviews of the exact head: algorithm/data integrity, transport/security, and tests/CI. Address actionable issues, re-run applicable tests, and re-review affected changes. Do not represent AI reviews as human maintainer approvals.

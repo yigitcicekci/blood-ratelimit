@@ -1,0 +1,42 @@
+namespace blood_ratelimit_http
+
+/// Map a budget result to an early HTTP rejection. None means the caller may run its handler.
+/// On error never run the protected handler. No storage calls and no error detail leakage.
+pub fn rejection(result: Result<blood_ratelimit.QuotaDecision, blood_ratelimit.Error>) -> Option<http.Response> {
+    match result {
+        .Ok(d) => {
+            if d.allowed { return .None }
+            let response = http.Response.error_json(429, "RATE_LIMITED", "Request budget exhausted")
+            let seconds = if d.retry_after_ms == 0 { 1 } else { (d.retry_after_ms - 1) / 1000 + 1 }
+            let response = response.with_header("Retry-After", "$seconds")
+            .Some(with_quota(move response, d))
+        },
+        .Err(_) => .Some(http.Response.error_json(503, "RATE_LIMIT_UNAVAILABLE", "Request budget unavailable").with_header("Cache-Control", "no-store")),
+    }
+}
+
+/// Attach informational relative quota headers to a caller-owned response.
+pub fn with_quota(move response: http.Response, decision: blood_ratelimit.QuotaDecision) -> http.Response {
+    let reset_seconds = if decision.reset_ms == 0 { 0 } else { (decision.reset_ms - 1) / 1000 + 1 }
+    response.with_header("X-RateLimit-Remaining", "${decision.remaining}").with_header("X-RateLimit-Reset-After", "$reset_seconds").with_header("Cache-Control", "no-store")
+}
+
+test "HTTP rejected and unavailable are distinct and sanitized" {
+    let denied = blood_ratelimit.QuotaDecision { allowed: false, remaining: 2, reset_ms: 2200, retry_after_ms: 1001 }
+    let .Some(response) = rejection(.Ok(denied)) else {
+        assert false
+        return
+    }
+    assert response.status == 429
+    assert response.header("Retry-After") == .Some("2")
+    assert response.header("X-RateLimit-Remaining") == .Some("2")
+    assert response.header("X-RateLimit-Reset-After") == .Some("3")
+    let .Some(unavailable) = rejection(.Err(blood_ratelimit.Error.Unavailable)) else {
+        assert false
+        return
+    }
+    assert unavailable.status == 503
+    assert unavailable.header("Retry-After").is_none()
+    let allowed = blood_ratelimit.QuotaDecision { allowed: true, remaining: 0, reset_ms: 1000, retry_after_ms: 0 }
+    assert rejection(.Ok(allowed)).is_none()
+}

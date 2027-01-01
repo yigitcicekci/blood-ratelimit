@@ -21,3 +21,9 @@ Do not add distributed locks, idempotency middleware, queueing, dashboards or a 
 - TLS certificate and host validation; no fail-open behavior.
 - HTTP 429 vs 503, reset/Retry-After, typed errors without sensitive details.
 - Real benchmark of request latency, errors, memory, Redis operations. Do not conflate process start time with request latency.
+
+## v0.2.0 implementation status
+
+- The v0.1.0 prerequisites (verified-TLS constructor and integration fixtures, HTTP adapter and real socket demo, unprivileged Redis/Valkey CI) are included in the v0.2.0 development branch.
+- Weighted fixed-window updates retain the v0.0.1 key/counter contract. The continuous budget implements the equivalent GCRA/token-bucket transition with exact bounded virtual-debt units and Redis time; no second copy of the algorithm.
+- v0.3.0 remains multi-budget atomic admission. Do not imply that independently consuming multiple policies is atomic.

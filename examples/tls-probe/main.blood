@@ -1,0 +1,16 @@
+namespace tls_probe
+
+pub fn main() -> u8 fails { std.sys.IoError, tls.Error, redis.Error, blood_ratelimit.Error } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let config = redis.Config.from_url(args[0])?
+        let roots = tls.TrustStore.from_pem(std.sys.Fs.read(args[1])?)?
+        let c = blood_ratelimit.connect_verified(config, move roots)?
+        defer c.close()
+        let result = blood_ratelimit.consume(mut c, "tls-test", "opaque", 1000, 60_000)?
+        if !result.allowed { return 3 }
+        std.sys.Stdio.write_out("verified TLS quota consumed\n")?
+        0
+    }
+}

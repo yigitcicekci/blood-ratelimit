@@ -1,0 +1,13 @@
+Package {
+    name: "http_demo"
+    version: "0.2.0"
+    entry: "http_demo.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
+    deps: [
+        Dep { name: "blood_ratelimit", source: .Path { path: "../../pkg/limiter" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "blood_ratelimit_http", source: .Path { path: "../../pkg/http_adapter" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+}
