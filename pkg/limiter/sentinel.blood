@@ -1,0 +1,85 @@
+namespace blood_ratelimit
+
+/// A bounded endpoint descriptor, never a URI or an instruction to connect.
+@derive(Eq)
+pub struct SentinelEndpoint {
+    pub host: str,
+    pub port: u16,
+}
+
+/// Ask the caller-owned authenticated Sentinel for one master-name observation.
+/// The returned endpoint must exactly match a validated caller-owned allowlist.
+/// No connections, retries, DNS lookups, redirects, or failover are performed.
+pub fn discover_sentinel_primary(mut sentinel: redis.Client, master_name: str, trusted_endpoints: [SentinelEndpoint]) -> SentinelEndpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if !valid_master_name(master_name) || trusted_endpoints.is_empty() || trusted_endpoints.len() > 16 {
+        fail .InvalidPolicy
+    }
+    for endpoint in trusted_endpoints {
+        if endpoint.port == 0 || !valid_sentinel_host(endpoint.host) { fail .InvalidPolicy }
+    }
+    let discovered = sentinel_primary_endpoint(mut sentinel, master_name)?
+    for endpoint in trusted_endpoints {
+        if endpoint.host == discovered.host && endpoint.port == discovered.port {
+            return SentinelEndpoint { host: endpoint.host.clone(), port: endpoint.port }
+        }
+    }
+    fail .InvalidState
+}
+
+/// Require a direct connection to report ROLE master at this instant.
+/// This observation is not a quorum, fencing token, or future write guarantee.
+pub fn observe_primary(mut client: redis.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    observe_primary_role(mut client)?
+}
+
+priv fn ascii_alnum(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+priv fn valid_master_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+/// Conservative DNS/IPv4 spelling only. Exact matching, no aliases or
+/// normalization. IPv6 and URL forms are intentionally unsupported.
+priv fn valid_sentinel_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let labels = host.split(".")
+    let numeric = true
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.byte(0) == 45 || label.byte(label.len() - 1) == 45 { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !ascii_alnum(b) && b != 45 { return false }
+            if b < 48 || b > 57 { numeric = false }
+        }
+    }
+    // Avoid noncanonical all-numeric IP spellings such as 127.1 and 0127.0.0.1.
+    if numeric {
+        if labels.len() != 4 { return false }
+        for label in labels {
+            if label.len() > 3 || (label.len() > 1 && label.byte(0) == 48) { return false }
+            let part = 0u64
+            for i in 0..label.len() {
+                part = part * 10 + (label.byte(i) - 48).to_u64()
+            }
+            if part > 255 { return false }
+        }
+    }
+    true
+}
+
+test "sentinel validates bounded master and exact safe DNS IPv4 spellings" {
+    assert valid_master_name("quota-prod_1")
+    assert !valid_master_name("") && !valid_master_name("a b") && !valid_master_name("x\n")
+    assert valid_sentinel_host("db-1.example.com") && valid_sentinel_host("localhost")
+    assert valid_sentinel_host("127.0.0.1")
+    for bad in ["", "a..b", "-a.example", "a-.example", "example.", "127.1", "0127.0.0.1", "256.1.1.1", "127.0.0.1:6379", "redis://host", "host@evil", "host/path", "host?query", "host#frag", "host%00", "host\n", "[::1]", "é.com"] {
+        assert !valid_sentinel_host(bad)
+    }
+}

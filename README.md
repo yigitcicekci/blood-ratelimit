@@ -1,23 +1,23 @@
 # blood-ratelimit (experimental)
 
-Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.6.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
+Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 0.7.0 is an early, experimental project; neither it nor Blood 0.0.30 is production-ready.
 
 ## Packages
 
-- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), sliding window counter, read-only quota inspection, dynamic fixed-window policies, trusted-administrator reset, atomic multi-budget admission, opt-in metrics and verified TLS connection construction.
+- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), sliding window counter, read-only quota inspection, dynamic fixed-window policies, trusted-administrator reset, atomic multi-budget admission, caller-owned Cluster/Sentinel topology helpers, opt-in metrics and verified TLS connection construction.
 - `blood_ratelimit_http` (`pkg/http_adapter`): optional HTTP response adapter backed by Blood's official HTTP package. The core does not depend on HTTP or a native TLS provider.
 
 ## Install from Git
 
-Blood 0.0.30 uses Git repositories and version tags for third-party packages, rather than a central registry. Install from an immutable reviewed commit, or from the `v0.6.0` tag **once it is published**. See the [version-matched upstream package guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/packages.md).
+Blood 0.0.30 uses Git repositories and version tags for third-party packages, rather than a central registry. Install from an immutable reviewed commit, or from the `v0.7.0` tag **once it is published**. See the [version-matched upstream package guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/packages.md).
 
 ```sh
-# After v0.6.0 is tagged, preview package resolution and capability requirements.
-blood pkg add github:yigitcicekci/blood-ratelimit@v0.6.0 --name=blood_ratelimit --path=pkg/limiter --dry-run
-blood pkg add github:yigitcicekci/blood-ratelimit@v0.6.0 --name=blood_ratelimit_http --path=pkg/http_adapter --dry-run
+# After v0.7.0 is tagged, preview package resolution and capability requirements.
+blood pkg add github:yigitcicekci/blood-ratelimit@v0.7.0 --name=blood_ratelimit --path=pkg/limiter --dry-run
+blood pkg add github:yigitcicekci/blood-ratelimit@v0.7.0 --name=blood_ratelimit_http --path=pkg/http_adapter --dry-run
 ```
 
-Before the tag exists, replace `@v0.6.0` with `@<reviewed-40-character-commit-SHA>`. The core is sufficient for callers that do not use Blood's HTTP package. Grant only the required capabilities in your standalone `package.blood`, then run `blood pkg lock` and `blood check --frozen`. Commit the generated lockfile. The HTTP adapter and core must both resolve to the same immutable revision when using public core types.
+Before the tag exists, replace `@v0.7.0` with `@<reviewed-40-character-commit-SHA>`. The core is sufficient for callers that do not use Blood's HTTP package. Grant only the required capabilities in your standalone `package.blood`, then run `blood pkg lock` and `blood check --frozen`. Commit the generated lockfile. The HTTP adapter and core must both resolve to the same immutable revision when using public core types.
 
 For ready-to-use manifest examples and grant details, see [installation](docs/INSTALL.md). The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
 
@@ -83,7 +83,7 @@ let combined = blood_ratelimit.consume_all(mut client, budgets)?
 
 Supply trusted policies and tenant-scoped identities from your authorization layer. The function accepts 1–16 distinct full storage keys, including a mixture of fixed, continuous, and sliding policies. It uses the existing single-budget key layout and one atomic script execution to check every budget before charging any. A normal denial charges none; a malformed state or predictable write ACL denial is rejected before any write. The result is a `CombinedDecision`: `allowed` is the overall outcome, `retry_after_ms` is the maximum of ineligible budgets' retry delays (snapshot advice, not a guarantee under concurrent requests), and `budgets` describes each budget in input order. Per-budget `eligible` means that budget could accept the requested weight; it does **not** mean a debit occurred when the overall request was denied. Remaining/reset represent actual state, not hypothetical charges.
 
-Multi-key admission uses `redis.acl_check_cmd` (Redis 7.0+); this release is tested on standalone Redis 7.4.12 and Valkey 8.1.13. This is atomic with respect to competing admissions on a standalone datastore. Redis Lua scripts do not roll back prior writes on unexpected execution errors. A runtime error, lost response or server failure must be treated as unavailable, not automatically replayed. Partial charging is possible if the server encounters an unexpected write failure; use a dedicated, sufficiently provisioned noeviction datastore and preserve the fail-closed model. Cluster routing, cross-slot requests, multi-primary, failover and durable exactly-once semantics are not supported. Individual and combined calls share the same quotas.
+Multi-key admission uses `redis.acl_check_cmd` (Redis 7.0+); this release is tested on standalone Redis 7.4.12 and Valkey 8.1.13. This is atomic with respect to competing admissions on a standalone datastore or an explicitly routed same-slot Cluster primary. Redis Lua scripts do not roll back prior writes on unexpected execution errors. A runtime error, lost response or server failure must be treated as unavailable, not automatically replayed. Partial charging is possible if the server encounters an unexpected write failure; use a dedicated, sufficiently provisioned noeviction datastore and preserve the fail-closed model. Automatic Cluster routing, cross-slot requests, multi-primary, failover durability and exactly-once semantics are not supported. See [topology helpers](docs/TOPOLOGY.md). Individual and combined calls share the same quotas.
 
 ### Policy and storage semantics
 
@@ -92,7 +92,7 @@ Multi-key admission uses `redis.acl_check_cmd` (Redis 7.0+); this release is tes
 - Weights are positive and cannot exceed the fixed limit or configured burst. Fixed limit <=1e9, period/window <=86,400,000 ms. Continuous rate and burst <=1e6; the full refill horizon is at most one day. All intermediate integer values are within the exact integer range of Redis's Lua numbers.
 - Scope (1–64 bytes) and opaque identity (1–128 bytes) are caller-provided bounded identifiers and are stored verbatim in Redis keys; the library does not hash them. Derive tenant-scoped opaque identifiers in the application (e.g. keyed HMAC for guessable inputs), and never pass credentials or raw personal identifiers. Different policies are isolated. A policy configuration change intentionally creates a new budget. Deploy a change deliberately; never trust an arbitrary client-provided scope or weight.
 - Existing malformed counters, missing expiry, inconsistent smooth-budget TTL, future stored timestamps (clock rollback), and unexpected protocol replies fail closed while the state still exists. The fixed-window v1 counter alone cannot detect a manually shortened live TTL; expiry or missing state still cannot be distinguished from a legitimate fresh window. I/O error or ambiguous write returns `Unavailable`; do not automatically replay a mutation.
-- Redis is the authority. There is no SQL or local-memory fallback. Eviction/loss of committed state may restart a budget; fixed-window boundaries and upstream server clock jumps have documented limitations. Use dedicated noeviction capacity and explicit recovery policy for strict limits. Sentinel, Cluster, failover/partition correctness, eviction safety and exact global guarantees are **not** claimed.
+- Redis is the authority. There is no SQL or local-memory fallback. Eviction/loss of committed state may restart a budget; fixed-window boundaries and upstream server clock jumps have documented limitations. Use dedicated noeviction capacity and explicit recovery policy for strict limits. Automatic Cluster/Sentinel routing, failover/partition correctness, eviction safety and exact global guarantees are **not** claimed.
 
 ### Script cache and least-privilege Redis ACL
 
@@ -114,6 +114,10 @@ The optional [dynamic fixed-window API](docs/DYNAMIC.md) reads the active centra
 
 An explicit [trusted-administrator reset](docs/RESET.md) deletes one exact static budget. Never expose it as an unauthenticated/public action. The separate dynamic reset is revision-guarded and never deletes the policy itself; see the dynamic documentation.
 
+### Explicit Cluster and Sentinel compatibility
+
+The [topology helpers](docs/TOPOLOGY.md) calculate exact Redis hash slots for existing keys, preflight same-slot combined admission/inspection, and discover a Sentinel-reported primary only from a caller-supplied trusted endpoint allowlist. Clients and authenticated TLS configuration remain caller-owned. Redirects fail closed; no automatic reconnect, command replay, cross-slot atomicity or split-brain fencing.
+
 ### Optional metrics
 
 See [metrics and redacted diagnostics](docs/METRICS.md). The caller can opt into a bounded, identity-free outcome summary; the limiter itself never logs or emits data.
@@ -128,11 +132,15 @@ blood check --frozen
 blood lint --frozen
 mkdir -p build
 blood build load_probe.main --release -o build/load-probe --frozen
+blood build load_probe.topology.main --release -o build/topology-probe --frozen
 blood build http_demo.main --release -o build/http-demo --frozen
 # The first TLS build fetches the upstream archive with its pinned SHA-256.
 blood build tls_probe.main --release -o build/tls-probe
 blood build tls_probe.main --release -o build/tls-probe --frozen
-REDIS_SERVER="$(command -v redis-server)" REDIS_CLI="$(command -v redis-cli)" bash scripts/verify-integration.sh
+export REDIS_SERVER="$(command -v redis-server)" REDIS_CLI="$(command -v redis-cli)"
+bash scripts/verify-integration.sh
+python3 scripts/topology-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/topology-probe"
+python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe" --seconds 120
 ```
 
 Use the corresponding `valkey-server` and `valkey-cli` paths for Valkey. The harness owns fresh loopback servers, verifies their process IDs, uses ephemeral test certificates, tests native HTTP sockets and stops the disposable server to exercise 503. Do not run the integration suite against live services.

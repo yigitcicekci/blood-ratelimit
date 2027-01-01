@@ -1,0 +1,82 @@
+namespace load_probe.topology
+
+@derive(std.Json)
+priv struct Report { slot: u64, ok: bool, port: u64 }
+
+priv fn budgets(scope: str) -> Vec<blood_ratelimit.Budget> {
+    let batch: Vec<blood_ratelimit.Budget> = [
+        blood_ratelimit.Budget { scope: scope.clone(), identity: "same", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 2, window_ms: 3_600_000 }), weight: 1 },
+        blood_ratelimit.Budget { scope: scope.clone(), identity: "same", policy: .Rate(blood_ratelimit.RatePolicy { tokens: 1, period_ms: 3_600_000, burst: 3 }), weight: 1 },
+        blood_ratelimit.Budget { scope: scope.clone(), identity: "same", policy: .Sliding(blood_ratelimit.SlidingPolicy { limit: 3, window_ms: 3_600_000 }), weight: 1 },
+    ]
+    batch
+}
+
+pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, tls.Disabled } {
+        let args = std.os.args()
+        if args.len() != 5 { return 2 }
+        let mode = args[0]
+        let client = redis.Client.connect_url(args[1])?
+        defer client.close()
+        let scope = args[2]
+        let slot = 0u64
+        let port = 0u64
+        let ok = false
+        if mode == "cluster-slot" {
+            let batch = budgets(scope)
+            let common = blood_ratelimit.cluster_slot_all(batch)?
+            slot = common.to_u64()
+            ok = blood_ratelimit.cluster_slot(batch[0])? == common && blood_ratelimit.cluster_slot(batch[1])? == common && blood_ratelimit.cluster_slot(batch[2])? == common && blood_ratelimit.cluster_slot_dynamic(scope, "policy", "same")? == common
+        } else if mode == "cluster-admit" {
+            let batch = budgets(scope)
+            ok = blood_ratelimit.consume_all_cluster(mut client, batch)?.allowed
+        } else if mode == "cluster-peek" {
+            let batch = budgets(scope)
+            ok = blood_ratelimit.peek_all_cluster(mut client, batch)?.eligible
+        } else if mode == "cluster-cross" {
+            let batch = [
+                blood_ratelimit.Budget { scope: scope.clone(), identity: "same", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 2, window_ms: 3_600_000 }), weight: 1 },
+                blood_ratelimit.Budget { scope: args[3].clone(), identity: "same", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 2, window_ms: 3_600_000 }), weight: 1 },
+            ]
+            let result = try blood_ratelimit.consume_all_cluster(mut client, batch)
+            ok = result is .Err(blood_ratelimit.Error.InvalidPolicy)
+        } else if mode == "cluster-wrong" {
+            let batch = budgets(scope)
+            let result = try blood_ratelimit.consume_all_cluster(mut client, batch)
+            ok = result is .Err(blood_ratelimit.Error.Unavailable)
+        } else if mode == "cluster-dynamic" {
+            let configured = blood_ratelimit.configure_dynamic(mut client, scope, "policy", 0, 2, 3_600_000)?
+            let .Applied(policy) = configured else { return 2 }
+            if policy.revision != 1 { return 2 }
+            ok = blood_ratelimit.consume_dynamic(mut client, scope, "policy", "same", 1)?.quota.allowed
+        } else if mode == "role" {
+            blood_ratelimit.observe_primary(mut client)?
+            ok = true
+        } else if mode == "role-denied" {
+            let result = try blood_ratelimit.observe_primary(mut client)
+            ok = result is .Err(blood_ratelimit.Error.InvalidState)
+        } else if mode == "sentinel-admit" {
+            blood_ratelimit.observe_primary(mut client)?
+            ok = blood_ratelimit.consume(mut client, scope, "same", 10, 3_600_000)?.allowed
+        } else if mode == "sentinel-discover" || mode == "sentinel-denied" {
+            let p1 = std.num.parse_u64(args[3])?
+            let p2 = std.num.parse_u64(args[4])?
+            if p1 == 0 || p1 > 65535 || p2 == 0 || p2 > 65535 { return 2 }
+            let allowlist = [
+                blood_ratelimit.SentinelEndpoint { host: "127.0.0.1", port: p1.to_u16() },
+                blood_ratelimit.SentinelEndpoint { host: "127.0.0.1", port: p2.to_u16() },
+            ]
+            if mode == "sentinel-discover" {
+                let endpoint = blood_ratelimit.discover_sentinel_primary(mut client, scope, allowlist)?
+                port = endpoint.port.to_u64()
+                ok = endpoint.host == "127.0.0.1"
+            } else {
+                let result = try blood_ratelimit.discover_sentinel_primary(mut client, scope, allowlist)
+                ok = result is .Err(blood_ratelimit.Error.InvalidState)
+            }
+        } else { return 2 }
+        std.sys.Stdio.write_out(std.json.encode(Report { slot, ok, port }))?
+        0
+    }
+}

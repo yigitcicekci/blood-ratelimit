@@ -42,6 +42,10 @@ test "import remote core policy and public decision" {
     assert updated is .Applied(_)
     let reset: blood_ratelimit.ResetOutcome = .Missing
     assert reset == .Missing
+    let endpoint = blood_ratelimit.SentinelEndpoint { host: "db.example", port: 6379 }
+    assert endpoint.port == 6379
+    let tagged = blood_ratelimit.Budget { scope: "{tenant}:api", identity: "opaque", policy: .Fixed(fixed), weight: 1 }
+    assert blood_ratelimit.cluster_slot(tagged)? == 14419
     let metrics = blood_ratelimit.Metrics.new()
     let outcome = blood_ratelimit.MetricOutcome.from_quota(.Ok(result))
     metrics.record(outcome)
