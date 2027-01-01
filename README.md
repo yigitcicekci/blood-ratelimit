@@ -128,6 +128,15 @@ If upgrading an ACL-restricted client from earlier code, grant both `EVALSHA` an
 
 `blood_ratelimit_http.rejection(try consume_weighted(...))` returns an optional early HTTP response: 429 with Retry-After and relative quota headers, or generic 503 on failure. Only `.None` permits the protected handler. `with_quota` attaches safe informational headers and `Cache-Control: no-store`; it does not authenticate requests or choose user IDs. `rejection_combined(try consume_all(...))` uses the overall retry delay for 429 or generic 503; it deliberately omits misleading aggregate remaining/reset headers. The runnable [loopback HTTP example](examples/http-demo) uses a configured demo identity, not untrusted request headers, and is not a production server.
 
+Exact sliding admission returns the same strict `QuotaDecision`. For guarded
+and extended dynamic admission, explicitly pass the returned `quota` decision
+(or preserve the typed error) to the adapter; merely reading an inspection
+never authorizes work. Partial admission returns a separate confirmed grant,
+not a strict decision. Execute only that granted amount; zero allows no work,
+and its retry delay concerns one token. If the business operation must be
+all-or-nothing, use strict admission instead. Never translate an ambiguous
+mutation failure into a zero grant or retry.
+
 ### Trusted policy management
 
 The optional [dynamic fixed-window API](docs/DYNAMIC.md) reads the active centrally stored policy and quota in one operation. Limit changes use a revision-checked administrative update, preserve the same actor counters and cannot silently reset the window. Existing v4 dynamic fixed-window and static APIs remain unchanged. The v4 API is fixed-only and is not accepted by the static combined-budget API.
@@ -192,7 +201,7 @@ python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$
 
 Use the corresponding `valkey-server` and `valkey-cli` paths for Valkey. The harness owns fresh loopback servers, verifies their process IDs, uses ephemeral test certificates, tests native HTTP sockets and stops the disposable server to exercise 503. Do not run the integration suite against live services.
 
-GitHub CI uses pinned compiler/archive checksums and separate real Redis and Valkey jobs. See the [API contract](docs/API_CONTRACT.md), [operation and upgrade guidance](docs/OPERATIONS.md), [roadmap](docs/ROADMAP.md), [verification](docs/VERIFICATION.md), [extended native compatibility](docs/EXTENDED_VERIFICATION.md), and [benchmark/endurance verification](docs/BENCHMARK_VERIFICATION.md). Read [CONTRIBUTING](CONTRIBUTING.md) before submitting changes and report security vulnerabilities privately according to [SECURITY](SECURITY.md).
+GitHub CI uses pinned compiler/archive checksums and separate real Redis and Valkey jobs. See the [API contract](docs/API_CONTRACT.md), [operation and upgrade guidance](docs/OPERATIONS.md), [persistence, reconnect and recovery evidence](docs/RECOVERY.md), [roadmap](docs/ROADMAP.md), [verification](docs/VERIFICATION.md), [extended native compatibility](docs/EXTENDED_VERIFICATION.md), and [benchmark/endurance verification](docs/BENCHMARK_VERIFICATION.md). Read [CONTRIBUTING](CONTRIBUTING.md) before submitting changes and report security vulnerabilities privately according to [SECURITY](SECURITY.md).
 
 ## License
 

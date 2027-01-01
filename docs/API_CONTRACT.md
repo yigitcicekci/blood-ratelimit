@@ -149,6 +149,14 @@ caller-owned upstream
   remaining/reset headers. Single-quota responses use existing
   `X-RateLimit-Remaining` and `X-RateLimit-Reset-After` (relative seconds).
   Applications must not treat a read-only snapshot as an HTTP authorization.
+  Exact sliding returns a strict `QuotaDecision`. Guarded and extended dynamic
+  admission wrap that decision in the public `quota` field: explicitly pass it
+  or the original typed error to the adapter. Partial admission returns
+  `PartialQuotaDecision`, not an all-or-nothing authorization: zero grants
+  permit no work, positive grants authorize only that amount, and zero-grant
+  retry delay describes one token. Use strict admission if the application
+  cannot execute partial work; no adapter should fabricate a full grant or
+  reinterpret a typed failure as zero admitted.
 
 ## Redis storage schema
 

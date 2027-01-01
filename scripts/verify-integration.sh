@@ -47,3 +47,7 @@ python3 scripts/guarded-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_C
 # The v7 fixture owns its own datastore and independently contending clients.
 blood build load_probe.dynamic_extended.main --release -o build/dynamic-extended-probe --frozen
 python3 scripts/dynamic-extended-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/dynamic-extended-probe"
+
+# An isolated persistence/reconnect fixture owns disposable processes and AOF files.
+blood build load_probe.recovery.main --release -o build/recovery-probe --frozen
+python3 scripts/recovery-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/recovery-probe"
