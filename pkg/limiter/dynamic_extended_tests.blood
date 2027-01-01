@@ -1,0 +1,296 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "extended dynamic script digest matches Redis SCRIPT LOAD" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let digest = c.cmd_strs(["SCRIPT", "LOAD", DYNAMIC_EXTENDED])?
+        let .Bulk(value) = digest else {
+            assert false
+            return
+        }
+        assert value == std.bytes.of_str(DYNAMIC_EXTENDED_SHA)
+    }
+}
+
+@tag("integration")
+test "extended dynamic rate burst revisions preserve debt across unseen revisions" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let operator = redis.Client.connect_url(url)?
+        defer operator.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy_key = extended_policy_key(scope, "api")?
+        let key = extended_counter_key(scope, "api", "actor")?
+        let initial = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 })
+        let low = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 60_000, burst: 3 })
+        let lower = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 60_000, burst: 2 })
+        let raised = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 60_000, burst: 9 })
+        assert configure_dynamic_extended(mut operator, scope, "api", 0, initial)? == .Applied(DynamicExtendedPolicy { revision: 1, policy: initial })
+        assert configure_dynamic_extended(mut operator, scope, "api", 0, initial)? == .Conflict
+        let fresh = peek_dynamic_extended(mut c, scope, "api", "actor", 8)?
+        assert fresh.quota.eligible && fresh.quota.remaining == 10 && fresh.quota.reset_ms == 0 && c.pttl(key)? == -2
+        let accepted = consume_dynamic_extended(mut c, scope, "api", "actor", 8)?
+        assert accepted.quota.allowed && accepted.quota.remaining == 2 && accepted.quota.reset_ms == 480_000
+        let saved = c.get_str(key)?
+        let ttl = c.pttl(key)?
+        assert configure_dynamic_extended(mut operator, scope, "api", 1, low)? == .Applied(DynamicExtendedPolicy { revision: 2, policy: low })
+        assert configure_dynamic_extended(mut operator, scope, "api", 2, lower)? == .Applied(DynamicExtendedPolicy { revision: 3, policy: lower })
+        assert configure_dynamic_extended(mut operator, scope, "api", 2, raised)? == .Conflict
+        assert c.get_str(key)? == saved && c.pttl(key)? <= ttl
+        let wrong_rate = ExtendedPolicy.Rate(RatePolicy { tokens: 2, period_ms: 60_000, burst: 9 })
+        let wrong_period = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 30_000, burst: 9 })
+        let wrong_kind = ExtendedPolicy.Sliding(SlidingPolicy { limit: 9, window_ms: 60_000 })
+        assert (try configure_dynamic_extended(mut operator, scope, "api", 3, wrong_rate)) == .Err(Error.InvalidPolicy)
+        assert (try configure_dynamic_extended(mut operator, scope, "api", 3, wrong_period)) == .Err(Error.InvalidPolicy)
+        assert (try configure_dynamic_extended(mut operator, scope, "api", 3, wrong_kind)) == .Err(Error.InvalidPolicy)
+        assert get_dynamic_extended_policy(mut c, scope, "api")? == DynamicExtendedPolicy { revision: 3, policy: lower }
+        let denied = consume_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert !denied.quota.allowed && denied.policy.revision == 3 && denied.quota.remaining == 0
+        assert denied.quota.reset_ms > 120_000 && denied.quota.retry_after_ms > 0
+        let snapshot = peek_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert !snapshot.quota.eligible && snapshot.quota.remaining == 0
+        assert (try consume_dynamic_extended(mut c, scope, "api", "actor", 3)) == .Err(Error.InvalidPolicy)
+        assert (try peek_dynamic_extended(mut c, scope, "api", "actor", 3)) == .Err(Error.InvalidPolicy)
+        assert c.get_str(key)? == saved && c.pttl(key)? <= ttl
+        assert configure_dynamic_extended(mut operator, scope, "api", 3, raised)? == .Applied(DynamicExtendedPolicy { revision: 4, policy: raised })
+        let after = consume_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert after.policy.revision == 4 && after.quota.allowed && after.quota.remaining == 0 && after.quota.reset_ms > 480_000
+        assert c.get_str(policy_key)? == .Some("4:1:9:60000:1") && c.pttl(policy_key)? == -1
+        assert !consume_dynamic_extended(mut c, scope, "api", "actor", 1)?.quota.allowed
+    }
+}
+
+@tag("integration")
+test "extended dynamic rate below existing debt stays denied until real refill" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = extended_counter_key(scope, "api", "actor")?
+        let initial = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 500, burst: 4 })
+        let lowered = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 500, burst: 1 })
+        let _ = configure_dynamic_extended(mut c, scope, "api", 0, initial)?
+        assert consume_dynamic_extended(mut c, scope, "api", "actor", 4)?.quota.allowed
+        let _ = configure_dynamic_extended(mut c, scope, "api", 1, lowered)?
+        let denied = peek_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert !denied.quota.eligible && denied.quota.retry_after_ms == denied.quota.reset_ms
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while c.pttl(key)? >= 0 && std.sys.Clock.now() < deadline {}
+        assert c.pttl(key)? == -2
+        let fresh = consume_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert fresh.policy.revision == 2 && fresh.quota.allowed && fresh.quota.remaining == 0
+    }
+}
+
+@tag("integration")
+test "extended sliding lowered limit retains historical buckets and new allowance" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = extended_counter_key(scope, "api", "actor")?
+        let initial = ExtendedPolicy.Sliding(SlidingPolicy { limit: 10, window_ms: 3_600_000 })
+        let lowered = ExtendedPolicy.Sliding(SlidingPolicy { limit: 3, window_ms: 3_600_000 })
+        let raised = ExtendedPolicy.Sliding(SlidingPolicy { limit: 9, window_ms: 3_600_000 })
+        let _ = configure_dynamic_extended(mut c, scope, "api", 0, initial)?
+        let fresh = peek_dynamic_extended(mut c, scope, "api", "actor", 8)?
+        assert fresh.quota.eligible && fresh.quota.remaining == 10 && fresh.quota.reset_ms == 0 && c.pttl(key)? == -2
+        assert consume_dynamic_extended(mut c, scope, "api", "actor", 8)?.quota.allowed
+        let saved = c.get_str(key)?
+        let ttl = c.pttl(key)?
+        let _ = configure_dynamic_extended(mut c, scope, "api", 1, lowered)?
+        let denied = consume_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert !denied.quota.allowed && denied.quota.remaining == 0 && denied.quota.retry_after_ms > 0
+        assert (try peek_dynamic_extended(mut c, scope, "api", "actor", 4)) == .Err(Error.InvalidPolicy)
+        assert c.get_str(key)? == saved && c.pttl(key)? <= ttl
+        assert (try configure_dynamic_extended(mut c, scope, "api", 2, .Sliding(SlidingPolicy { limit: 9, window_ms: 3_600_001 }))) == .Err(Error.InvalidPolicy)
+        let _ = configure_dynamic_extended(mut c, scope, "api", 2, raised)?
+        let accepted = consume_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert accepted.policy.revision == 3 && accepted.quota.allowed && accepted.quota.remaining == 0
+        assert !consume_dynamic_extended(mut c, scope, "api", "actor", 1)?.quota.allowed
+    }
+}
+
+@tag("integration")
+test "extended sliding previous bucket above lowered cap uses real time model" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = extended_counter_key(scope, "api", "actor")?
+        let .Int(sample) = c.eval("local t=redis.call('TIME');return tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)", [], [])? else {
+            assert false
+            return
+        }
+        let now = sample.to_u64()
+        let period = 600_000u64
+        if period - now % period < 5000 { period = 601_000 }
+        if period - now % period < 5000 { period = 603_000 }
+        assert period - now % period >= 5000
+        let initial = ExtendedPolicy.Sliding(SlidingPolicy { limit: 10, window_ms: period })
+        let lowered = ExtendedPolicy.Sliding(SlidingPolicy { limit: 3, window_ms: period })
+        let _ = configure_dynamic_extended(mut c, scope, "api", 0, initial)?
+        // Canonical prior-bucket state as if earlier valid old-policy activity
+        // occurred, seeded using real server time and exact retention.
+        let _ = c.eval("local t=redis.call('TIME');local n=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);local w=tonumber(ARGV[1]);local left=w-n%w;local last=n-n%w-1;return redis.call('SET',KEYS[1],string.format('%.0f:0:8:10',last),'PX',left)", [key.clone()], ["$period"])?
+        let _ = configure_dynamic_extended(mut c, scope, "api", 1, lowered)?
+        let saved = c.get_str(key)?
+        let snapshot = peek_dynamic_extended(mut c, scope, "api", "actor", 3)?
+        assert !snapshot.quota.eligible && snapshot.quota.reset_ms > 0 && snapshot.quota.reset_ms <= period
+        // Full current-policy weight requires all old estimated usage to decay,
+        // even when the historical count exceeds the new policy limit.
+        let used = (8 * snapshot.quota.reset_ms + period - 1) / period
+        let remaining = if used >= 3 { 0u64 } else { 3 - used }
+        assert snapshot.quota.remaining == remaining
+        assert snapshot.quota.retry_after_ms == snapshot.quota.reset_ms
+        assert c.get_str(key)? == saved
+    }
+}
+
+@tag("integration")
+test "extended sliding new writer cap may be smaller than historical previous bucket" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = extended_counter_key(scope, "api", "actor")?
+        let .Int(sample) = c.eval("local t=redis.call('TIME');return tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)", [], [])? else {
+            assert false
+            return
+        }
+        let now = sample.to_u64()
+        // Find an epoch-aligned period with sufficient room for the real
+        // fixture, whose previous bucket has decayed below two tokens.
+        let period = 0u64
+        for offset in 0..500 {
+            let candidate = 600_000 + offset * 1000
+            let left = candidate - now % candidate
+            if left >= 5000 && left * 8 <= candidate * 2 {
+                period = candidate
+                break
+            }
+        }
+        assert period > 0
+        let initial = ExtendedPolicy.Sliding(SlidingPolicy { limit: 10, window_ms: period })
+        let lowered = ExtendedPolicy.Sliding(SlidingPolicy { limit: 3, window_ms: period })
+        let _ = configure_dynamic_extended(mut c, scope, "api", 0, initial)?
+        let _ = c.eval("local t=redis.call('TIME');local n=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);local w=tonumber(ARGV[1]);local left=w-n%w;local last=n-n%w-1;return redis.call('SET',KEYS[1],string.format('%.0f:0:8:10',last),'PX',left)", [key.clone()], ["$period"])?
+        let _ = configure_dynamic_extended(mut c, scope, "api", 1, lowered)?
+        let admitted = consume_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert admitted.quota.allowed
+        let .Some(stored) = c.get_str(key)? else {
+            assert false
+            return
+        }
+        assert stored.ends_with(":8:1:3")
+        // A subsequent read must validate weighted historical state against
+        // the *writing* limit without rejecting raw previous=8 > limit=3.
+        let snapshot = peek_dynamic_extended(mut c, scope, "api", "actor", 1)?
+        assert snapshot.policy.revision == 2 && snapshot.quota.remaining <= 2
+        assert c.get_str(key)? == .Some(stored)
+    }
+}
+
+@tag("integration")
+test "extended dynamic policy and historical writer corruption fail closed" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy_key = extended_policy_key(scope, "api")?
+        let key = extended_counter_key(scope, "api", "actor")?
+        let proposed = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 })
+        assert (try consume_dynamic_extended(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        for invalid in ["01:1:10:60000:1", "1:3:10:60000:1", "1:1:10:60000:0", "1:2:10:60000:1", "1:1:1000001:60000:1", "1:1:10:0:1", "1:2:10:43200001:0", "111111111111111111111111111111111111111111111111111111111111111111111111111111111111:1:10:60000:1"] {
+            c.set(policy_key, invalid)?
+            assert (try get_dynamic_extended_policy(mut c, scope, "api")) == .Err(Error.InvalidState)
+            assert (try configure_dynamic_extended(mut c, scope, "api", 0, proposed)) == .Err(Error.InvalidState)
+            assert (try peek_dynamic_extended(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+            assert c.pttl(key)? == -2
+        }
+        c.set_ex(policy_key, "1:1:10:60000:1", 60)?
+        assert (try get_dynamic_extended_policy(mut c, scope, "api")) == .Err(Error.InvalidState)
+        c.set(policy_key, "1000000000:1:10:60000:1")?
+        assert (try configure_dynamic_extended(mut c, scope, "api", 1_000_000_000, proposed)) == .Err(Error.InvalidPolicy)
+        c.set(policy_key, "1:1:10:60000:1")?
+        c.set(key, "1:1:10")?
+        assert (try consume_dynamic_extended(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        c.set_ex(key, "60000:9007199254740990:10", 60)?
+        assert (try peek_dynamic_extended(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);return redis.call('SET',KEYS[1],string.format('120000:%.0f:1',now),'PX',120000)", [key.clone()], [])?
+        assert (try consume_dynamic_extended(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);return redis.call('SET',KEYS[1],string.format('120000:%.0f:10',now),'PX',1000)", [key.clone()], [])?
+        assert (try peek_dynamic_extended(mut c, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert reset_dynamic_extended(mut c, scope, "api", "actor", 1)? == .Applied(true)
+        assert c.pttl(key)? == -2 && c.get_str(policy_key)? == .Some("1:1:10:60000:1")
+        let sliding_key = extended_policy_key(scope, "sliding")?
+        let sliding_counter = extended_counter_key(scope, "sliding", "actor")?
+        c.set(sliding_key, "1:2:8:60000:0")?
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);return redis.call('SET',KEYS[1],string.format('%.0f:0:8:3',now),'PX',120000-now%60000)", [sliding_counter.clone()], [])?
+        assert (try consume_dynamic_extended(mut c, scope, "sliding", "actor", 1)) == .Err(Error.InvalidState)
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);return redis.call('SET',KEYS[1],string.format('%.0f:0:8:8',now),'PX',1000)", [sliding_counter.clone()], [])?
+        assert (try peek_dynamic_extended(mut c, scope, "sliding", "actor", 1)) == .Err(Error.InvalidState)
+    }
+}
+
+@tag("integration")
+test "extended dynamic exact reset and runtime ACL do not touch old v4 or policy" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let operator = redis.Client.connect_url(url)?
+        defer operator.close()
+        let data = redis.Client.connect_url(url)?
+        defer data.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let user = "extended-$scope"
+        let policy_key = extended_policy_key(scope, "api")?
+        let key = extended_counter_key(scope, "api", "actor")?
+        let other = extended_counter_key(scope, "api", "other")?
+        let legacy = dynamic_counter_key(scope, "api", "actor")?
+        let policy = ExtendedPolicy.Rate(RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 })
+        let _ = configure_dynamic(mut operator, scope, "api", 0, 4, 60_000)?
+        assert consume_dynamic(mut operator, scope, "api", "actor", 2)?.quota.allowed
+        let _ = configure_dynamic_extended(mut operator, scope, "api", 0, policy)?
+        let _ = operator.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password",
+            "(+eval +evalsha ~$policy_key ~$key)",
+            "(+eval_ro +evalsha_ro %R~$policy_key %R~$key)",
+            "(+get +pttl +time %R~$policy_key %R~$key)",
+            "(+set ~$key)"] )?
+        let _ = data.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
+        assert get_dynamic_extended_policy(mut data, scope, "api")?.revision == 1
+        assert peek_dynamic_extended(mut data, scope, "api", "actor", 1)?.quota.remaining == 10
+        assert operator.pttl(key)? == -2
+        assert consume_dynamic_extended(mut data, scope, "api", "actor", 3)?.quota.allowed
+        assert (try configure_dynamic_extended(mut data, scope, "api", 1, policy)) == .Err(Error.Unavailable)
+        assert (try data.cmd_strs(["SET", policy_key.clone(), "2:1:100:60000:1"])).is_err()
+        assert (try reset_dynamic_extended(mut data, scope, "api", "actor", 1)) == .Err(Error.Unavailable)
+        assert consume_dynamic_extended(mut operator, scope, "api", "other", 2)?.quota.allowed
+        let saved = operator.get_str(other)?
+        assert configure_dynamic_extended(mut operator, scope, "api", 1, policy)? == .Applied(DynamicExtendedPolicy { revision: 2, policy })
+        assert reset_dynamic_extended(mut operator, scope, "api", "actor", 1)? == .Conflict
+        assert reset_dynamic_extended(mut operator, scope, "api", "actor", 2)? == .Applied(true)
+        assert reset_dynamic_extended(mut operator, scope, "api", "actor", 2)? == .Applied(false)
+        assert operator.pttl(key)? == -2 && operator.get_str(other)? == saved
+        assert operator.get_str(legacy)? == .Some("2") && operator.get_str(policy_key)? == .Some("2:1:10:60000:1")
+        let _ = operator.cmd_strs(["ACL", "DELUSER", user])?
+    }
+}
+
+test "extended policy decoder bounds historical quota response and rejects malformed data" {
+    assert (try decode_extended_policy([.Int(1), .Int(1), .Int(3), .Int(1), .Int(1), .Int(0)])) == .Err(Error.InvalidState)
+    let impossible: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(0), .Int(0), .Int(400_000), .Int(0)])
+    assert (try decode_extended_quota(impossible, 1, false)) == .Err(Error.InvalidState)
+    let lower: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(0), .Int(0), .Int(400_000), .Int(200_000)])
+    let snapshot = decode_extended_quota(lower, 1, false)?
+    assert !snapshot.quota.eligible && snapshot.quota.reset_ms > 120_000
+}

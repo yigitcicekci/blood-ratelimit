@@ -1,0 +1,215 @@
+namespace blood_ratelimit
+
+/// One policy read and, if admitted, one exact actor write. Dynamic state
+/// validates against the writer's historical capacity, not today's lower cap.
+priv const DYNAMIC_EXTENDED: str = """
+local operation = ARGV[1]
+local function number(raw)
+  if not raw then return nil end
+  local n = tonumber(raw)
+  if not n or n < 0 or n > 9007199254740991 or string.format('%.0f', n) ~= raw then return nil end
+  return n
+end
+local function valid(kind, limit, period, rate)
+  if not kind or not limit or not period or not rate or limit < 1 or limit > 1000000 or period < 1 then return false end
+  if kind == 1 then
+    return rate >= 1 and rate <= 1000000 and period <= 86400000 and limit * period <= rate * 86400000
+  end
+  return kind == 2 and rate == 0 and period <= 43200000
+end
+
+local raw = redis.call('GET', KEYS[1])
+local revision, kind, limit, period, rate
+if raw then
+  if #raw > 80 then return {-1} end
+  local a,b,c,d,e = string.match(raw, '^(%d+):(%d+):(%d+):(%d+):(%d+)$')
+  revision,kind,limit,period,rate = number(a),number(b),number(c),number(d),number(e)
+  if not revision or revision < 1 or revision > 1000000000 or
+      not valid(kind,limit,period,rate) or redis.call('PTTL',KEYS[1]) ~= -1 then return {-1} end
+end
+if operation == 'configure' then
+  local expected = number(ARGV[2])
+  local next_kind, next_limit, next_period, next_rate = number(ARGV[3]),number(ARGV[4]),number(ARGV[5]),number(ARGV[6])
+  if not expected or expected > 1000000000 or not valid(next_kind,next_limit,next_period,next_rate) then return {-2} end
+  if not raw then
+    if expected ~= 0 then return {0} end
+    revision = 0
+  else
+    if expected ~= revision then return {0} end
+    -- An immutable rate and token unit allow debt to be decayed exactly even
+    -- if an actor missed arbitrarily many intermediate policy revisions.
+    if next_kind ~= kind or next_period ~= period or next_rate ~= rate or revision == 1000000000 then return {-2} end
+  end
+  revision = revision + 1
+  redis.call('SET',KEYS[1],string.format('%.0f:%.0f:%.0f:%.0f:%.0f',revision,next_kind,next_limit,next_period,next_rate))
+  return {1,revision,next_kind,next_limit,next_period,next_rate}
+end
+if not raw then return {-1} end
+if operation == 'get' then return {1,revision,kind,limit,period,rate} end
+if operation == 'reset' then
+  if number(ARGV[2]) ~= revision then return {0} end
+  return {1,redis.call('DEL',KEYS[2])}
+end
+if operation ~= 'consume' and operation ~= 'peek' then return {-2} end
+local weight = number(ARGV[2])
+if not weight or weight < 1 or weight > limit then return {-2} end
+local result = redis.call('TIME')
+local now = tonumber(result[1]) * 1000 + math.floor(tonumber(result[2]) / 1000)
+if now < 0 or now > 9007199254740991 then return {-1} end
+local value = redis.call('GET',KEYS[2])
+if value and #value > 80 then return {-1} end
+local capacity = limit * period
+local charge = weight * period
+local remaining, reset, retry
+local next_value, next_ttl
+if kind == 1 then
+  local debt = 0
+  if value then
+    local a,b,c = string.match(value,'^(%d+):(%d+):(%d+)$')
+    local stored, last, writer_burst = number(a),number(b),number(c)
+    if not stored or stored < 1 or not last or last > now or
+        not valid(kind,writer_burst,period,rate) or stored > writer_burst * period then return {-1} end
+    local elapsed = now - last
+    local expected_ttl = math.max(0,math.ceil(stored / rate) - elapsed)
+    local ttl = redis.call('PTTL',KEYS[2])
+    if ttl < 0 or ttl > math.ceil(writer_burst * period / rate) or
+        math.abs(ttl - expected_ttl) > 1 then return {-1} end
+    if elapsed < math.ceil(stored / rate) then debt = stored - elapsed * rate end
+  end
+  remaining = math.max(0,math.floor((capacity - debt) / period))
+  reset = math.ceil(debt / rate)
+  retry = charge <= capacity - debt and 0 or math.ceil((debt + charge - capacity) / rate)
+  if charge <= capacity - debt then
+    next_ttl = math.ceil((debt + charge) / rate)
+    next_value = string.format('%.0f:%.0f:%.0f',debt + charge,now,limit)
+  end
+else
+  local bucket = math.floor(now / period)
+  local left = period - (now - bucket * period)
+  local previous, current = 0,0
+  if value then
+    local a,b,c,d = string.match(value,'^(%d+):(%d+):(%d+):(%d+)$')
+    local last, saved_previous, saved_current, writer_limit = number(a),number(b),number(c),number(d)
+    if not last or last > now or not saved_previous or saved_previous > 1000000 or
+        not valid(kind,writer_limit,period,rate) or not saved_current or saved_current < 1 or
+        saved_current > writer_limit then return {-1} end
+    local stored_bucket = math.floor(last / period)
+    local stored_offset = last - stored_bucket * period
+    if saved_current * period + saved_previous * (period - stored_offset) > writer_limit * period then return {-1} end
+    local expected_ttl = math.max(0,2 * period - (now - stored_bucket * period))
+    local ttl = redis.call('PTTL',KEYS[2])
+    if ttl < 0 or ttl > 2 * period or math.abs(ttl - expected_ttl) > 1 then return {-1} end
+    if bucket == stored_bucket then
+      previous,current = saved_previous,saved_current
+    elseif bucket == stored_bucket + 1 then
+      previous = saved_current
+    end
+  end
+  local debt = current * period + previous * left
+  remaining = math.max(0,math.floor((capacity - debt) / period))
+  reset = current > 0 and period + left or (previous > 0 and left or 0)
+  retry = 0
+  if charge <= capacity - debt then
+    next_ttl = period + left
+    next_value = string.format('%.0f:%.0f:%.0f:%.0f',now,previous,current + weight,limit)
+  else
+    local needed = debt + charge - capacity
+    if previous > 0 and needed <= previous * left then retry = math.ceil(needed / previous)
+    else
+      if current == 0 then return {-1} end
+      retry = left + math.ceil((current * period + charge - capacity) / current)
+    end
+  end
+end
+local eligible = next_value and 1 or 0
+if operation == 'consume' and eligible == 1 then
+  redis.call('SET',KEYS[2],next_value,'PX',next_ttl)
+  remaining = remaining - weight
+  reset = next_ttl
+end
+return {1,revision,kind,limit,period,rate,eligible,remaining,reset,retry}
+"""
+
+priv const DYNAMIC_EXTENDED_SHA: str = "f47f6b392b2cddd0d5853e594fd0b726fcac5be9"
+
+priv fn configure_extended_key(mut client: redis.Client, move key: str, expected: u64, fields: ExtendedFields) -> ExtendedPolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = run_script(mut client, DYNAMIC_EXTENDED, DYNAMIC_EXTENDED_SHA, [key],
+        ["configure", "$expected", "${fields.kind}", "${fields.limit}", "${fields.period}", "${fields.rate}"], false)?
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() == 1 && values[0] == .Int(0) { return .Conflict }
+    let policy = decode_extended_policy(values)?
+    if policy.revision != expected + 1 || extended_fields(policy.policy)? != fields { fail .InvalidState }
+    .Applied(policy)
+}
+
+priv fn get_extended_key(mut client: redis.Client, move key: str) -> DynamicExtendedPolicy needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = run_script(mut client, DYNAMIC_EXTENDED, DYNAMIC_EXTENDED_SHA, [key], ["get"], true)?
+    let .Array(values) = reply else { fail .InvalidState }
+    decode_extended_policy(values)?
+}
+
+priv fn reset_extended_key(mut client: redis.Client, move policy_key: str, move counter_key: str, expected: u64) -> DynamicReset needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = run_script(mut client, DYNAMIC_EXTENDED, DYNAMIC_EXTENDED_SHA, [policy_key, counter_key], ["reset", "$expected"], false)?
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() == 1 && values[0] == .Int(0) { return .Conflict }
+    if values.len() != 2 || values[0] != .Int(1) { fail .InvalidState }
+    let .Int(removed) = values[1] else { fail .InvalidState }
+    if removed != 0 && removed != 1 { fail .InvalidState }
+    .Applied(removed == 1)
+}
+
+priv fn extended_quota(mut client: redis.Client, move policy_key: str, move counter_key: str, weight: u64, commit: bool) -> DynamicExtendedInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let operation = if commit { "consume" } else { "peek" }
+    let reply = run_script(mut client, DYNAMIC_EXTENDED, DYNAMIC_EXTENDED_SHA, [policy_key, counter_key], [operation, "$weight"], !commit)?
+    decode_extended_quota(reply, weight, commit)?
+}
+
+priv fn decode_extended_policy(values: [redis.Value]) -> DynamicExtendedPolicy fails { Error } {
+    if values.len() == 1 && values[0] == .Int(-2) { fail .InvalidPolicy }
+    if values.len() != 6 || values[0] != .Int(1) { fail .InvalidState }
+    let .Int(revision) = values[1] else { fail .InvalidState }
+    let .Int(kind) = values[2] else { fail .InvalidState }
+    let .Int(limit) = values[3] else { fail .InvalidState }
+    let .Int(period) = values[4] else { fail .InvalidState }
+    let .Int(rate) = values[5] else { fail .InvalidState }
+    if revision < 1 || revision > 1_000_000_000 || limit < 1 || period < 1 || rate < 0 { fail .InvalidState }
+    let policy: ExtendedPolicy = match kind {
+        1 => .Rate(RatePolicy { tokens: rate.to_u64(), period_ms: period.to_u64(), burst: limit.to_u64() }),
+        2 => {
+            if rate != 0 { fail .InvalidState }
+            .Sliding(SlidingPolicy { limit: limit.to_u64(), window_ms: period.to_u64() })
+        },
+        _ => fail .InvalidState,
+    }
+    let _ = extended_fields(policy) catch { _ => fail .InvalidState }
+    DynamicExtendedPolicy { revision: revision.to_u64(), policy }
+}
+
+priv fn decode_extended_quota(reply: redis.Value, weight: u64, commit: bool) -> DynamicExtendedInspection fails { Error } {
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() == 1 && values[0] == .Int(-2) { fail .InvalidPolicy }
+    if values.len() != 10 { fail .InvalidState }
+    let policy = decode_extended_policy(values.view_of()[0..6])?
+    let fields = extended_fields(policy.policy) catch { _ => fail .InvalidState }
+    if weight == 0 || weight > fields.limit { fail .InvalidState }
+    let .Int(eligible) = values[6] else { fail .InvalidState }
+    let .Int(remaining) = values[7] else { fail .InvalidState }
+    let .Int(reset) = values[8] else { fail .InvalidState }
+    let .Int(retry) = values[9] else { fail .InvalidState }
+    if (eligible != 0 && eligible != 1) || remaining < 0 || reset < 0 || retry < 0 { fail .InvalidState }
+    let rem = remaining.to_u64()
+    let horizon = reset.to_u64()
+    let delay = retry.to_u64()
+    // Old debt can exceed a lowered capacity; validate the reset against the
+    // maximum admissible historical horizon, not the active burst.
+    let max_ttl = if fields.kind == 1 { std.num.min(86_400_000, (1_000_000 * fields.period + fields.rate - 1) / fields.rate) } else { 2 * fields.period }
+    if rem > fields.limit || horizon > max_ttl || delay > horizon ||
+        ((horizon == 0) != (rem == fields.limit)) { fail .InvalidState }
+    if eligible == 1 {
+        if delay != 0 || (commit && (rem > fields.limit - weight || horizon == 0)) ||
+            (!commit && rem < weight) { fail .InvalidState }
+    } else if rem >= weight || delay == 0 {
+        fail .InvalidState
+    }
+    DynamicExtendedInspection { policy, quota: BudgetDecision { eligible: eligible == 1, remaining: rem, reset_ms: horizon, retry_after_ms: delay } }
+}

@@ -1,7 +1,8 @@
 # Public API and stored-state contract
 
 This v0.9 candidate extends the v0.8 compatibility baseline with opt-in partial
-continuous admission, v5 exact sliding and v6 guarded fixed policies. It is not a declaration that
+continuous admission, v5 exact sliding, v6 guarded fixed and v7 extended
+dynamic rate/approximate-sliding policies. It is not a declaration that
 Blood or this library is production-ready. The compiler and its standard packages are pinned
 to Blood 0.0.30; upstream pre-alpha compatibility and unaudited transport caveats
 still apply. See [operations](OPERATIONS.md) before deploying.
@@ -29,6 +30,9 @@ possible and must be documented with an upgrade plan.
 | `peek`, `peek_all` | Same budget input; `BudgetDecision` or `Inspection`, without charging |
 | `configure_dynamic`, `get_dynamic_policy` | Authorized CAS create/update or read of persistent fixed `DynamicPolicy { revision, limit, window_ms }`; `PolicyUpdate.Applied` / `.Conflict` or policy |
 | `consume_dynamic`, `peek_dynamic` | Trusted scope, policy ID, identity and weight; policy actually used plus quota decision or inspection |
+| `configure_dynamic_extended`, `get_dynamic_extended_policy` | Trusted CAS update/read of persistent `DynamicExtendedPolicy { revision, policy: ExtendedPolicy.Rate(RatePolicy)/Sliding(SlidingPolicy) }`; `ExtendedPolicyUpdate.Applied` / `.Conflict` or active policy |
+| `consume_dynamic_extended`, `peek_dynamic_extended` | Scope, policy ID, identity and weight; exact active policy plus `QuotaDecision` or no-charge `BudgetDecision` via `DynamicExtendedDecision/Inspection`; standalone |
+| `reset_dynamic_extended`, `cluster_slot_dynamic_extended` | Authorized exact actor deletion on matching revision (`DynamicReset`) or pure colocated v7 policy/actor slot calculation (`u16`) |
 | `reset`, `reset_dynamic` | Authorized exact-key deletion; `ResetOutcome.Deleted/Missing` or `DynamicReset.Applied(bool)/Conflict` |
 | `cluster_slot`, `cluster_slot_all`, `cluster_slot_dynamic` | Validate and calculate exact existing key slot(s); return `u16` slot |
 | `consume_all_cluster`, `peek_all_cluster` | Validate same-slot budgets then perform normal combined operation with caller-routed client |
@@ -39,14 +43,16 @@ possible and must be documented with an upgrade plan.
 
 For exact signatures and required capabilities see the
 [core source](../pkg/limiter/lib.blood), [exact sliding source](../pkg/limiter/exact_sliding.blood),
-[guarded source](../pkg/limiter/guarded.blood), [partial source](../pkg/limiter/partial.blood) and [installation](INSTALL.md). See authorized
-[reset](RESET.md), [dynamic](DYNAMIC.md), [partial continuous admission](PARTIAL.md),
+[guarded source](../pkg/limiter/guarded.blood), [partial source](../pkg/limiter/partial.blood),
+[extended dynamic source](../pkg/limiter/dynamic_extended.blood) and [installation](INSTALL.md). See authorized
+[reset](RESET.md), [dynamic fixed](DYNAMIC.md), [dynamic extended](DYNAMIC_EXTENDED.md),
+[partial continuous admission](PARTIAL.md),
 [exact sliding log](EXACT_SLIDING.md), [guarded fixed windows](GUARDED.md),
 [topology](TOPOLOGY.md) and [metrics](METRICS.md) usage. The core accepts a
 caller-owned upstream
 `redis.Client`; the application controls client lifecycle and thread/task safety.
 
-**Semantics** (existing v1–v4 behavior unchanged from v0.7; partial v2 and v5/v6 are additive):
+**Semantics** (existing v1–v4 behavior unchanged from v0.7; partial v2 and v5/v6/v7 are additive):
 
 - All quota numbers count whole units/points; all time fields are relative
   milliseconds, never Unix timestamps. `Decision` retains the legacy three
@@ -107,6 +113,27 @@ caller-owned upstream
   denial; no finite retry delay promises admission. A valid weight that fits the
   policy but not the current remaining budget is instead a normal denial.
   Preserve this distinction during mixed-version deployment.
+- Extended dynamic v7 is distinct from dynamic fixed v4. Its persistent policy
+  uses revision zero for create-only and exact revision CAS for updates; an
+  applied update increments revision, including numerically unchanged capacity.
+  Algorithm kind, rate tokens/period and sliding window are immutable. Only
+  rate burst or approximate-sliding limit may change. Updates never reset, clamp, refund
+  or rewrite actor state or TTL. Historical writer capacity validates stored
+  debt/buckets without assuming they already fit a newer, lower capacity.
+  A lower burst may leave outstanding integer debt above the new cap until it
+  decays at the unchanged rate; reset describes full historical-debt decay
+  (possibly longer than the new burst horizon). A lower sliding limit preserves
+  both epoch buckets and their TTL; the approximate estimated count may exceed
+  the new limit. Remaining clamps to zero when over the cap. Raising capacity
+  adds headroom against existing debt/counts, not a reset. An impossible
+  whole weight exceeding current policy is `InvalidPolicy`; a valid but
+  unavailable weight is ordinary denial. Each admission/peek returns the exact
+  active revision; peek and denial are nonmutating. Exact authorized reset
+  requires matching revision, removes only that actor key and retains policy
+  and other actors. Missing/expiring/corrupt policy fails closed. No implicit migration,
+  strict trailing-window guarantee, combined or partial dynamic admission;
+  the slot helper only validates colocated keys for caller routing. See
+  [v7 contract and ACLs](DYNAMIC_EXTENDED.md).
 - `Error.InvalidIdentity` is a locally invalid caller identifier;
   `InvalidPolicy` is an invalid policy/input (including the impossible dynamic
   weight above); `InvalidState` indicates an invalid decoded stored state or
@@ -139,13 +166,18 @@ zero; all numeric policy inputs are validated and bounded.
 | v4 dynamic counter | `blood-rl:v4:fixed:<scope_len>:<scope>:<policy_id_len>:<policy_id>:<identity>` | charged count (can exceed a now-lowered limit) | fixed TTL from first charge, no extension |
 | v5 exact sliding | `blood-rl:v5:exact-sliding:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | ordered canonical decimal `timestamp_ms:weight;` entries, same-ms coalesced; ≤ limit entries, ≤ limit × 22 bytes | newest admitted timestamp + window; no extension on denial or peek |
 | v6 guarded fixed | `blood-rl:v6:guarded:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | canonical decimal `last_ms:count:window_end_ms:block_end_ms`; count capped at limit, independent deadlines, ≤ 64 bytes | PEXPIRETIME equals larger active deadline, SET PXAT on mutation, ≤ 24h from mutation; denials and peek do not rewrite |
+| v7 extended dynamic policy | `blood-rl:v7:policy:<scope_len>:<scope>:<policy_id>` | canonical decimal `revision:kind:limit:period:rate`; kind 1 rate or 2 sliding (rate=0) | persistent, no TTL |
+| v7 extended rate counter | `blood-rl:v7:quota:<scope_len>:<scope>:<policy_id_len>:<policy_id>:<identity>` | `debt:last_ms:writer_burst`; writer capacity validates prior admitted debt | until historical debt decays, at most 1 day |
+| v7 extended sliding counter | same v7 actor key | `last_ms:previous:current:writer_limit`; writer capacity validates prior weighted state | until both epoch buckets expire, ≤ 2 windows |
 
 TTL is managed by Redis. Do not edit it manually. Exact v5 state is separately
 bounded before parsing and rejects detectable impossible histories, noncanonical
 entries, future timestamps and invalid TTL. Guarded v6 validates its canonical
 fields, Redis TIME and exact PEXPIRETIME before mutation. Logically expired
 quota/block components are immediately ignored; the later deadline retains
-the record without refreshing it on denial/peek. Detectable inconsistent
+the record without refreshing it on denial/peek. Extended v7 validates the
+persistent policy and actor state/TTL in one script, preserving historical
+debt or buckets under capacity revisions. Detectable inconsistent
 continuous/sliding TTLs, invalid persisted values and missing expected expiry
 fail closed; a shortened live fixed window cannot be distinguished from natural
 time progression. After expiry or data loss, missing static state and missing
@@ -176,8 +208,9 @@ behavior and upstream pins. The opt-in partial continuous operation shares
 the same v2 key and integer debt/TTL representation, so older exact-weight
 clients can continue strict admissions against that same state and do not need
 a key migration. They do not expose the new partial API. The v5 exact and v6
-guarded algorithms are opt-in new key families; older binaries lacking the respective policy cannot enforce them.
-Do not silently swap a live existing quota to either new family or let old
+guarded and v7 extended dynamic algorithms are opt-in new key families; older
+binaries lacking the respective policy cannot enforce them.
+Do not silently swap a live existing quota to any new family or let old
 clients authorize a new-only path. Coordinate cutover/wait-out or migration
 and rollback explicitly; use the existing policy path during mixed
 versions unless new-only admission is isolated. The CI fixture builds the

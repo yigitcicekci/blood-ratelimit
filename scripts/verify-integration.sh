@@ -43,3 +43,7 @@ python3 scripts/exact-sliding-integration.py --backend "$REDIS_SERVER" --cli "$R
 # The v6 guarded fixture owns its own loopback datastore and native probe.
 blood build load_probe.guarded.main --release -o build/guarded-probe --frozen
 python3 scripts/guarded-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/guarded-probe"
+
+# The v7 fixture owns its own datastore and independently contending clients.
+blood build load_probe.dynamic_extended.main --release -o build/dynamic-extended-probe --frozen
+python3 scripts/dynamic-extended-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/dynamic-extended-probe"

@@ -4,7 +4,7 @@ Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis
 
 ## Packages
 
-- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), optional atomic partial continuous grants, sliding window counter, bounded exact sliding log, opt-in guarded fixed windows, read-only quota inspection, dynamic fixed-window policies, trusted-administrator reset, atomic multi-budget admission, caller-owned Cluster/Sentinel topology helpers, opt-in metrics and verified TLS connection construction.
+- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), optional atomic partial continuous grants, sliding window counter, bounded exact sliding log, opt-in guarded fixed windows, read-only quota inspection, revisioned dynamic fixed/rate/sliding policies, trusted-administrator reset, atomic multi-budget admission, caller-owned Cluster/Sentinel topology helpers, opt-in metrics and verified TLS connection construction.
 - `blood_ratelimit_http` (`pkg/http_adapter`): optional HTTP response adapter backed by Blood's official HTTP package. The core does not depend on HTTP or a native TLS provider.
 
 ## Install from Git
@@ -110,7 +110,7 @@ Multi-key admission uses `redis.acl_check_cmd` (Redis 7.0+); this release is tes
 - Fixed windows begin at the first admitted request, preserve the v1 key/counter layout, and automatically expire.
 - The rate budget uses a GCRA-equivalent virtual debt: each token costs `period_ms` integer units; Redis server time decays debt by `tokens` units per millisecond. This is mathematically equivalent to a continuously replenished token bucket at millisecond resolution. One engine, no duplicate token-bucket/GCRA code or floating-point state. It uses a separate versioned key.
 - Exact-weight API weights are positive and cannot exceed the fixed limit or configured burst; the optional partial continuous API clamps a positive request to burst. Fixed limit <=1e9, period/window <=86,400,000 ms. Continuous rate and burst <=1e6; the full refill horizon is at most one day. All intermediate integer values are within the exact integer range of Redis's Lua numbers.
-- Scope (1–64 bytes) and opaque identity (1–128 bytes) are caller-provided bounded identifiers and are stored verbatim in Redis keys; the library does not hash them. Derive tenant-scoped opaque identifiers in the application (e.g. keyed HMAC for guessable inputs), and never pass credentials or raw personal identifiers. Different policies are isolated. A policy configuration change intentionally creates a new budget. Deploy a change deliberately; never trust an arbitrary client-provided scope or weight.
+- Scope (1–64 bytes) and opaque identity (1–128 bytes) are caller-provided bounded identifiers and are stored verbatim in Redis keys; the library does not hash them. Derive tenant-scoped opaque identifiers in the application (e.g. keyed HMAC for guessable inputs), and never pass credentials or raw personal identifiers. Different policies are isolated. A static policy configuration change intentionally creates a new budget. Deploy a change deliberately; never trust an arbitrary client-provided scope or weight.
 - Existing malformed counters, missing expiry, inconsistent smooth-budget TTL, future stored timestamps (clock rollback), and unexpected protocol replies fail closed while the state still exists. The fixed-window v1 counter alone cannot detect a manually shortened live TTL; expiry or missing state still cannot be distinguished from a legitimate fresh window. I/O error or ambiguous write returns `Unavailable`; do not automatically replay a mutation.
 - Redis is the authority. There is no SQL or local-memory fallback. Eviction/loss of committed state may restart a budget; fixed-window boundaries and upstream server clock jumps have documented limitations. Use dedicated noeviction capacity and explicit recovery policy for strict limits. Automatic Cluster/Sentinel routing, failover/partition correctness, eviction safety and exact global guarantees are **not** claimed.
 
@@ -130,7 +130,20 @@ If upgrading an ACL-restricted client from earlier code, grant both `EVALSHA` an
 
 ### Trusted policy management
 
-The optional [dynamic fixed-window API](docs/DYNAMIC.md) reads the active centrally stored policy and quota in one operation. Limit changes use a revision-checked administrative update, preserve the same actor counters and cannot silently reset the window. Existing fixed/rate/sliding APIs remain unchanged. Dynamic policies are intentionally limited to fixed windows and are not accepted by the static combined-budget API.
+The optional [dynamic fixed-window API](docs/DYNAMIC.md) reads the active centrally stored policy and quota in one operation. Limit changes use a revision-checked administrative update, preserve the same actor counters and cannot silently reset the window. Existing v4 dynamic fixed-window and static APIs remain unchanged. The v4 API is fixed-only and is not accepted by the static combined-budget API.
+
+The separate [dynamic extended v7 API](docs/DYNAMIC_EXTENDED.md) supports revisioned continuous rate and approximate sliding policy changes without resetting existing actor quota.
+
+```blood
+let initial = blood_ratelimit.ExtendedPolicy.Rate(
+    blood_ratelimit.RatePolicy { tokens: 1, period_ms: 1000, burst: 10 }
+)
+let created = blood_ratelimit.configure_dynamic_extended(mut admin_client, trusted_scope, "api", 0, initial)?
+let active = blood_ratelimit.get_dynamic_extended_policy(mut runtime_client, trusted_scope, "api")?
+let decision = blood_ratelimit.consume_dynamic_extended(mut runtime_client, trusted_scope, "api", opaque_actor, 3)?
+```
+
+The algorithm kind is immutable. For continuous rate, replenishment tokens and period are fixed; only burst changes. For approximate sliding, the window is fixed; only the limit changes. Revision-checked policy updates preserve stored counters, debt and TTLs with no clamp, reset or refund. Outstanding debt or historical bucket estimates can exceed a lowered capacity: remaining clamps at zero and admission waits until the requested whole weight fits. If weight itself exceeds the current capacity, it is invalid policy, not a temporary denial. The rate reset horizon can outlast the new burst horizon because historical debt is preserved. Separate v7 persistent policy and actor keys leave v4 unchanged. Configuration and exact actor reset require separately authorized callers; peek never charges, stale revisions conflict, and missing/corrupt policy fails closed rather than automatically recreating a quota. The pure slot helper requires colocated keys and caller-owned trusted routing. No implicit migration, combined participation, partial dynamic grants or strict trailing-window claim.
 
 An explicit [trusted-administrator reset](docs/RESET.md) deletes one exact static budget. Never expose it as an unauthenticated/public action. The separate dynamic reset is revision-guarded and never deletes the policy itself; the [exact sliding log reset](docs/EXACT_SLIDING.md) deletes only its own v5 key. No reset may be blindly replayed after an ambiguous write.
 

@@ -40,6 +40,11 @@ test "import remote core policy and public decision" {
     let guarded = blood_ratelimit.GuardedState { remaining: 9, window_reset_ms: 1000, blocked_ms: 500 }
     let guarded_decision = blood_ratelimit.GuardedDecision { quota: blood_ratelimit.QuotaDecision { allowed: false, remaining: 9, reset_ms: 1000, retry_after_ms: 500 }, blocked_ms: guarded.blocked_ms }
     assert !guarded_decision.quota.allowed && guarded_decision.quota.remaining == 9 && guarded_decision.blocked_ms == 500
+    let extended = blood_ratelimit.ExtendedPolicy.Rate(policy)
+    let active = blood_ratelimit.DynamicExtendedPolicy { revision: 1, policy: extended }
+    let extended_update: blood_ratelimit.ExtendedPolicyUpdate = .Applied(active)
+    assert extended_update is .Applied(_)
+    assert blood_ratelimit.cluster_slot_dynamic_extended("{tenant}:api", "policy", "actor")? == 14419
     let sliding_budget = blood_ratelimit.Budget { scope: "api", identity: "opaque", policy: .Sliding(sliding), weight: 2 }
     assert sliding_budget.weight == 2
     let inspection = blood_ratelimit.Inspection { eligible: true, retry_after_ms: 0, budgets: [blood_ratelimit.BudgetDecision { eligible: true, remaining: 10, reset_ms: 0, retry_after_ms: 0 }].to_vec() }
