@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Verify remote package boundaries from fresh standalone consumers.
+set -euo pipefail
+: "${SOURCE_REPO:?owner/repo}"
+: "${SOURCE_REV:?40-character Git commit}"
+[[ "$SOURCE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$SOURCE_REV" =~ ^[0-9a-f]{40}$ ]] || exit 2
+url="https://github.com/$SOURCE_REPO.git"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/core" "$tmp/adapter"
+cat > "$tmp/core/package.blood" <<MANIFEST
+Package {
+    name: "core_consumer"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [Dep { name: "blood_ratelimit", source: .Git { url: "$url", rev: "$SOURCE_REV", path: "pkg/limiter" }, caps: [.Clock, .Fs, .Net, .Random] }]
+    grants: [
+        Grant { via: ["blood_ratelimit", "redis"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Grant { via: ["blood_ratelimit", "tls"], source: .Blood, caps: [.Fs] },
+        Grant { via: ["blood_ratelimit", "redis", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ]
+}
+MANIFEST
+cat > "$tmp/core/lib.blood" <<'BLOOD'
+namespace core_consumer
+
+test "import remote core policy and public decision" {
+    let policy = blood_ratelimit.RatePolicy { tokens: 10, period_ms: 1000, burst: 20 }
+    let result = blood_ratelimit.QuotaDecision { allowed: true, remaining: 19, reset_ms: 100, retry_after_ms: 0 }
+    assert policy.burst == 20 && result.allowed
+}
+BLOOD
+cat > "$tmp/adapter/package.blood" <<MANIFEST
+Package {
+    name: "adapter_consumer"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [Dep { name: "blood_ratelimit_http", source: .Git { url: "$url", rev: "$SOURCE_REV", path: "pkg/http_adapter" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }]
+    grants: [
+        Grant { via: ["blood_ratelimit_http", "blood_ratelimit"], source: .Git { url: "$url", path: "pkg/limiter" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Grant { via: ["blood_ratelimit_http", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Grant { via: ["blood_ratelimit_http", "blood_ratelimit", "redis"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Grant { via: ["blood_ratelimit_http", "http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["blood_ratelimit_http", "blood_ratelimit", "tls"], source: .Blood, caps: [.Fs] },
+        Grant { via: ["blood_ratelimit_http", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ]
+}
+MANIFEST
+cat > "$tmp/adapter/lib.blood" <<'BLOOD'
+namespace adapter_consumer
+
+test "import the remote optional adapter and its locked sibling core" {
+    let err: Result<blood_ratelimit.QuotaDecision, blood_ratelimit.Error> = .Err(.Unavailable)
+    let .Some(response) = blood_ratelimit_http.rejection(err) else {
+        assert false
+        return
+    }
+    assert response.status == 503
+}
+BLOOD
+(
+  cd "$tmp/core"
+  blood pkg lock
+  printf 'External core package:\n'
+  blood check --frozen
+  BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen
+  [[ "$(grep -c "commit: \"$SOURCE_REV\"" package.lock)" == 1 ]]
+)
+(
+  cd "$tmp/adapter"
+  # First prove the adapter alone resolves both sibling packages from the same rev.
+  blood pkg lock
+  [[ "$(grep -c "commit: \"$SOURCE_REV\"" package.lock)" == 2 ]]
+)
+# Blood requires direct dependency declarations for every package whose public
+# types the consumer names. Consumers calling the adapter normally name core types.
+cat > "$tmp/adapter/package.blood" <<MANIFEST
+Package {
+    name: "adapter_consumer"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "blood_ratelimit", source: .Git { url: "$url", rev: "$SOURCE_REV", path: "pkg/limiter" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "blood_ratelimit_http", source: .Git { url: "$url", rev: "$SOURCE_REV", path: "pkg/http_adapter" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+    grants: [
+        Grant { via: ["blood_ratelimit", "redis"], source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Grant { via: ["blood_ratelimit", "tls"], source: .Blood, caps: [.Fs] },
+        Grant { via: ["blood_ratelimit_http", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Grant { via: ["blood_ratelimit_http", "http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["blood_ratelimit_http", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ]
+}
+MANIFEST
+(
+  cd "$tmp/adapter"
+  blood pkg lock
+  printf 'External adapter package with direct core types:\n'
+  blood check --frozen
+  BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --frozen
+  [[ "$(grep -c "commit: \"$SOURCE_REV\"" package.lock)" == 2 ]]
+)

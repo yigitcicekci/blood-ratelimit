@@ -12,10 +12,13 @@ Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis
 In a standalone Blood project, pin a reviewed commit (or release tag after it exists) rather than an unbounded branch. For example, the core package can be previewed without modifying the consumer:
 
 ```sh
-blood pkg add https://github.com/yigitcicekci/blood-ratelimit.git --name=blood_ratelimit --path=pkg/limiter --rev=<full-commit-sha> --dry-run
+# Set REV to the full Git commit SHA you intend to install.
+blood pkg add https://github.com/yigitcicekci/blood-ratelimit.git --name=blood_ratelimit --path=pkg/limiter --rev="$REV" --dry-run
+# Optional HTTP package resolves the core at the same immutable commit.
+blood pkg add https://github.com/yigitcicekci/blood-ratelimit.git --name=blood_ratelimit_http --path=pkg/http_adapter --rev="$REV" --dry-run
 ```
 
-Grant only the explicitly listed Redis/TLS capabilities on your consumer's manifest; then add the package, lock dependencies and run `blood check --frozen`. The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
+Grant only the explicitly listed capabilities on your consumer's manifest; then add the package, lock dependencies and run `blood check --frozen`. Both package names must be explicit because the directory names differ. A consumer that names core types when calling the HTTP adapter declares both packages directly, at the same revision (Blood enforces direct dependency visibility). See the [standalone consumer smoke test](scripts/consumer-smoke.sh) for the tested dependency/grant manifests. The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
 
 ## API
 

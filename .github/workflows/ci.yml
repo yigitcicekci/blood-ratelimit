@@ -79,3 +79,10 @@ jobs:
       - name: Run real database, multiprocess and TLS tests
         shell: bash
         run: bash scripts/verify-integration.sh
+      - name: Verify standalone consumers from exact Git commit
+        if: matrix.backend == 'redis'
+        shell: bash
+        env:
+          SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          SOURCE_REV: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bash scripts/consumer-smoke.sh
