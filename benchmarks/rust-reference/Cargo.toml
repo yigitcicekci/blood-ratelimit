@@ -1,0 +1,10 @@
+[package]
+name = "blood-ratelimit-rust-reference"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[dependencies]
+redis-rate = { version = "=0.1.1", default-features = false }
+redis = { version = "=0.29.5", default-features = false, features = ["script"] }

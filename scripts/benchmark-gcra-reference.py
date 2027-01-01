@@ -26,7 +26,8 @@ RATE = 1
 PERIOD_MS = 1000
 BURST = 50_000
 SEED_WEIGHT = 1000
-GO_EPOCH_S = 1_483_228_800
+REFERENCE_EPOCH_S = 1_483_228_800
+RUST_REFERENCES = ("rust-library", "rust-persistent")
 
 
 def redis_time_ms(redis):
@@ -54,18 +55,27 @@ def states(redis, reference):
             fixture.require(abs(Decimal(expires) - tat) <= 2, "Blood virtual-debt expiry mismatch")
             result.append((tat, debt, stamp))
         else:
-            tat = (Decimal(body.decode("ascii")) + GO_EPOCH_S) * 1000
-            fixture.require(tat.is_finite() and tat > 0, "Invalid Go theoretical arrival time")
-            # redis_rate v10.0.1 uses SET EX ceil(reset_after), so expiry
+            tat = (Decimal(body.decode("ascii")) + REFERENCE_EPOCH_S) * 1000
+            fixture.require(tat.is_finite() and tat > 0, "Invalid reference theoretical arrival time")
+            # Go and Rust references use SET EX ceil(reset_after), so expiry
             # can be up to one second after virtual debt drains.
-            fixture.require(-2 <= Decimal(expires) - tat <= 1002, "Go theoretical-arrival expiry mismatch")
+            fixture.require(-2 <= Decimal(expires) - tat <= 1002, "Reference theoretical-arrival expiry mismatch")
             result.append((tat, None, None))
     fixture.require(redis.command("DBSIZE") == IDENTITIES, "Unexpected GCRA key count")
     return result
 
 
+def connections_and_loads(redis):
+    info = redis.info("commandstats")
+    script_loads = int(dict(part.split("=", 1) for part in
+        info.get("cmdstat_script|load", "calls=0").split(","))["calls"])
+    return {"connections": int(redis.info("stats")["total_connections_received"]),
+            "script_loads": script_loads}
+
+
 def seeded(args, redis, url, pid):
     before = fixture.scripts(redis)
+    lifecycle_before = connections_and_loads(redis)
     t0 = redis_time_ms(redis)
     proc = subprocess.run(fixture.probe_command(args, url, "bench", "seed", IDENTITIES, 0, 30, IDENTITIES, 1, pid),
                           capture_output=True, text=True, timeout=60)
@@ -74,15 +84,26 @@ def seeded(args, redis, url, pid):
     fixture.require(report["attempts"] == IDENTITIES, "Seed did not cover all identities")
     t1 = redis_time_ms(redis)
     delta = fixture.delta(before, fixture.scripts(redis))
-    fixture.require(delta == {"eval": 1, "evalsha": IDENTITIES, "eval_ro": 0, "evalsha_ro": 0},
+    lifecycle = fixture.delta(lifecycle_before, connections_and_loads(redis))
+    if args.reference in RUST_REFERENCES:
+        # redis-rs Script first invokes EVALSHA, then SCRIPT LOAD on NOSCRIPT,
+        # and repeats EVALSHA. The one cold miss is counted by commandstats.
+        expected = {"eval": 0, "evalsha": IDENTITIES + 1, "eval_ro": 0, "evalsha_ro": 0}
+        expected_loads = 1
+    else:
+        expected = {"eval": 1, "evalsha": IDENTITIES, "eval_ro": 0, "evalsha_ro": 0}
+        expected_loads = 0
+    fixture.require(delta == expected and lifecycle["script_loads"] == expected_loads,
                     "Seed did not warm exactly one script with expected calls")
+    expected_connections = IDENTITIES + 1 if args.reference == "rust-library" else 1
+    fixture.require(lifecycle["connections"] == expected_connections, "Unexpected seed connection lifecycle")
     initial = states(redis, args.reference)
     for tat, debt, stamp in initial:
         seeded_at = tat - SEED_WEIGHT * PERIOD_MS
         fixture.require(t0 - 2 <= seeded_at <= t1 + 2, "Initial GCRA debt disagrees with seed time bound")
         if args.reference == "blood":
             fixture.require(debt == SEED_WEIGHT * PERIOD_MS and stamp == seeded_at, "Blood seed debt mismatch")
-    return initial, delta
+    return initial, delta, lifecycle
 
 
 def verify_final(args, redis, initial, reports, offsets):
@@ -122,9 +143,9 @@ def verify_final(args, redis, initial, reports, offsets):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", choices=("blood", "go"), required=True)
+    parser.add_argument("--reference", choices=("blood", "go", *RUST_REFERENCES), required=True)
     parser.add_argument("--backend", required=True, help="trusted Redis or Valkey executable")
-    parser.add_argument("--binary", required=True, help="compiled Blood/Go GCRA probe")
+    parser.add_argument("--binary", required=True, help="compiled Blood/Go/Rust GCRA probe")
     parser.add_argument("--seconds", type=int, default=5)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
@@ -135,7 +156,7 @@ def main():
     args.identities = IDENTITIES
     args.budgets = 1
     args.workload = "accepted"
-    # Both probes are direct executables. The shared fixture uses engine=blood
+    # All probes are direct executables. The shared fixture uses engine=blood
     # for direct executable invocation and all-EVALSHA globally warm scripts;
     # output identifies the actual comparator separately.
     args.engine = "blood"
@@ -174,9 +195,15 @@ def main():
             with closing(redis):
                 url = f"redis://127.0.0.1:{port}/0"
                 baseline = fixture.memory(redis)
-                initial, seed_commands = seeded(args, redis, url, server.pid)
+                initial, seed_commands, seed_lifecycle = seeded(args, redis, url, server.pid)
                 seeded_memory = fixture.memory(redis)
+                lifecycle_before = connections_and_loads(redis)
                 reports, offsets, warm = fixture.run_workers(args, redis, url, server.pid)
+                lifecycle = fixture.delta(lifecycle_before, connections_and_loads(redis))
+                expected_connections = args.workers + warm["attempts"] if args.reference == "rust-library" else args.workers
+                fixture.require(lifecycle == {"connections": expected_connections, "script_loads": 0},
+                                "Unexpected measured connection or script-load lifecycle")
+                warm["connection_and_script_load_counts"] = lifecycle
                 fixture.require(warm["all_workers_completed_duration"] and warm["workers_reaching_attempt_cap"] == 0,
                                 "GCRA comparison did not complete requested duration without cap")
                 audit = verify_final(args, redis, initial, reports, offsets)
@@ -189,7 +216,8 @@ def main():
                     "environment": {"backend_version": info.get("valkey_version", info.get("redis_version")),
                                     "machine": platform.machine(), "kernel": platform.release(),
                                     "probe_sha256": hashlib.sha256(Path(args.binary).read_bytes()).hexdigest()},
-                    "seed_script_commands": seed_commands, "baseline_memory_bytes": baseline,
+                    "seed_script_commands": seed_commands, "seed_connection_and_script_load_counts": seed_lifecycle,
+                    "baseline_memory_bytes": baseline,
                     "seeded_memory_bytes": seeded_memory, "warm_existing_keys": warm, "state_audit": audit,
                 }, sort_keys=True))
         finally:
