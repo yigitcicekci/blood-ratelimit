@@ -64,3 +64,28 @@ Three independent AI reviewer scopes were requested: algorithm/data integrity, H
 - After the TTL hardening, full native suites passed 15/15 on each datastore, all 4,800 multiprocess admissions still matched their quotas and one-EVAL counts, both HTTP and TLS suites passed. The preceding local timing table was taken before the hardening; do not compare it as a controlled before/after benchmark.
 
 - Package/CI review found a real release blocker: the adapter's relative `.Path` dependency worked in the workspace but was rejected by Blood for an external Git package. The adapter now references its sibling by locked package name; the reviewed public commit resolved both packages to the same immutable revision. Two fresh standalone consumers then passed frozen checking and native tests (1/1 each): core directly, and adapter with its sibling core declared directly for the public types. The external-adapter-only lock was verified first. This is now a CI gate, not just a workspace test.
+
+## v0.3.0–v0.4.0 candidate — 2027-01-01
+
+Verified native toolchain and source archives as above, with clean Redis 7.4.12/Valkey 8.1.13 TLS builds through a single `src/Makefile` target graph. The v0.2.0 post-merge Redis job failed before library tests (and failed again on retry with missing `luaopen_bit` at link time). The two top-level recursive make processes shared and could clean the same Lua dependency archive concurrently. Both clean direct-src builds passed; CI now prints compiler errors instead of only a tail.
+
+- Frozen check and lint: pass (zero findings). Native release builds for load, HTTP and TLS probes passed, lock unchanged.
+- Full native verification: 26/26 tests on Redis and 26/26 on Valkey, no skipped/refused tests; repeated after strengthening the restricted ACL fixture to prove that its earlier SET is admitted and later INCRBY fails independently. Combined tests include mixed budgets with legacy counters, order-independent denial, unchanged state/TTL and absent fresh keys, malformed later state, bounded/duplicate request validation, separate tenants and write ACL preflight.
+- Six request modes × 600 requests × two backends = 7,200 actual native concurrent admission attempts. Both combined orderings each ran 100 and 500 calls per backend with one EVAL per call. Exactly two requests admitted: fixed counter 6 and smooth virtual debt consistent with six charged tokens. Denied requests never charged the other budget.
+- Real two-process HTTP sockets: single and combined 200/429; combined retry header, no false aggregate remaining/reset headers, spoofed forwarding/identity headers do not bypass the demo quota. Owned Redis/Valkey fixture stopped: both routes 503, liveness 200. TLS valid chain/hostname passed; wrong CA, hostname, plaintext and unbounded timeouts rejected.
+- External package review reproduced a service-wiring error when two host-dependent metrics integration tests lived inside the production-named file. The tests were moved without removing coverage into `metrics_tests.blood`; production API unchanged.
+- Metrics tests: fixed six labels, 48-byte saturating counters, independent copies, no heap allocations under the native budget guard. The guard's negative control intentionally allocated and failed with heap_budget_exceeded. Real quota admission/denial, malformed state, invalid input and disconnected client mapped to one outcome per operation.
+- Independent algorithm review ran 8,000 actual randomized mixed-budget EVALs per backend. Exact state model checked Redis 7,965 / Valkey 7,951 cases; the 35 and 49 boundary-clock cases were not used for exact-state assertions. A further 800 EVALs per engine used the byte-identical integrated Lua (Redis 800 exact, Valkey 798 exact and 2 boundary-clock cases). In total: 17,600 independent EVALs, 17,514 exact-state assertions and 86 boundary-clock cases. All checked transitions, protocol shape, late ACL, wrong-type and corrupt-state cases passed. The Lua timestamp snapshot was separately verified on both engines. Decoder hardening now rejects impossible retry/reset states.
+- Independent security review: native mixed fixed/rate requests over two real HTTP processes on both backends, malformed later state -> generic 503 even when an earlier budget denies; denied state unchanged. Native combined TLS fixture verified two counters debited once only on verified transport; wrong CA/hostname/plaintext/unbounded timeouts all rejected on both.
+- The fixed-window Lua implementation now shares a larger transition script with all modes (one EVAL, no extra network round trip). This is not a claim of zero latency or bandwidth overhead.
+
+Selected combined-mode observations (100 processes, five calls each, two accepted; single-host scheduler and concurrent reviewer workloads mean these are not controlled throughput comparisons):
+
+| Backend | Order | 500 calls admitted/denied | Key bytes (sum) | Request p50/p95/p99 (ms) |
+|---|---|---:|---:|---|
+| Redis | fixed then rate | 2/498 | 248 | 14.985/48.260/190.486 |
+| Redis | rate then fixed | 2/498 | 264 | 20.102/85.518/105.804 |
+| Valkey | fixed then rate | 2/498 | 232 | 1.808/19.701/38.368 |
+| Valkey | rate then fixed | 2/498 | 232 | 16.174/71.955/88.685 |
+
+The native tests cover Linux standalone fixtures, not managed/production environments. An unexpected write error can partially debit a script, since Redis Lua has no rollback. Errors are fail-closed and no ambiguous charge is automatically replayed. Cross-slot Cluster, failover, lost/evicted keys, DNS deadline, upstream compiler and other OS guarantees remain out of scope. Remote CI and external consumer installation from the final Git SHA must pass before merge; no release/tag is created by development or validation.

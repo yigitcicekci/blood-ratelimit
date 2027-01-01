@@ -1,6 +1,6 @@
 Package {
     name: "tls_probe"
-    version: "0.2.0"
+    version: "0.4.0"
     entry: "tls_probe.main"
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     deps: [

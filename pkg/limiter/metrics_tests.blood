@@ -1,0 +1,80 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "metrics observe real limiter decisions and errors without changing quota" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let metrics = Metrics.new()
+        let first = try consume_weighted(mut c, scope, "synthetic", 1, 60000, 1)
+        assert MetricOutcome.from_quota(first) == .Allowed
+        metrics.record(MetricOutcome.from_quota(first))
+        let second = try consume_weighted(mut c, scope, "synthetic", 1, 60000, 1)
+        assert MetricOutcome.from_quota(second) == .Denied
+        metrics.record(MetricOutcome.from_quota(second))
+        let invalid_policy = try consume_weighted(mut c, scope, "synthetic", 0, 60000, 1)
+        metrics.record(MetricOutcome.from_quota(invalid_policy))
+        let invalid_identity = try consume_weighted(mut c, scope, "", 1, 60000, 1)
+        metrics.record(MetricOutcome.from_quota(invalid_identity))
+        let key = "blood-rl:v1:${scope.len()}:$scope:1:60000:synthetic"
+        assert c.get(key)? == .Some(std.bytes.of_str("1"))
+        c.set(key, "invalid")?
+        let invalid_state = try consume_weighted(mut c, scope, "synthetic", 1, 60000, 1)
+        metrics.record(MetricOutcome.from_quota(invalid_state))
+        let _ = c.del(key)?
+        let response = c.cmd_strs(["CLIENT", "ID"])?
+        let .Int(id) = response else {
+            assert false
+            return
+        }
+        let killed = control.cmd_strs(["CLIENT", "KILL", "ID", "$id"])?
+        let .Int(kill_count) = killed else {
+            assert false
+            return
+        }
+        assert kill_count == 1
+        let unavailable = try consume_weighted(mut c, scope, "synthetic", 1, 60000, 1)
+        metrics.record(MetricOutcome.from_quota(unavailable))
+        let outcomes: [MetricOutcome; 6] = [.Allowed, .Denied, .InvalidPolicy, .InvalidIdentity, .Unavailable, .InvalidState]
+        for outcome in outcomes {
+            assert metrics.count(outcome) == 1
+        }
+    }
+}
+
+@tag("integration")
+test "metrics observe combined admission once per request" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let budgets = [
+            Budget { scope: scope.clone(), identity: "synthetic-a", policy: .Fixed(FixedPolicy { limit: 1, window_ms: 60_000 }), weight: 1 },
+            Budget { scope: scope.clone(), identity: "synthetic-b", policy: .Fixed(FixedPolicy { limit: 1, window_ms: 60_000 }), weight: 1 },
+        ]
+        let metrics = Metrics.new()
+        let first = try consume_all(mut c, budgets)
+        assert MetricOutcome.from_combined(first) == .Allowed
+        metrics.record(MetricOutcome.from_combined(first))
+        let .Ok(admitted) = first else {
+            assert false
+            return
+        }
+        assert admitted.allowed && admitted.budgets.len() == 2
+        let second = try consume_all(mut c, budgets)
+        assert MetricOutcome.from_combined(second) == .Denied
+        metrics.record(MetricOutcome.from_combined(second))
+        let .Ok(denied) = second else {
+            assert false
+            return
+        }
+        assert !denied.allowed && denied.budgets.len() == 2
+        assert metrics.count(.Allowed) == 1 && metrics.count(.Denied) == 1
+        assert MetricOutcome.from_combined(.Err(Error.Unavailable)) == .Unavailable
+    }
+}

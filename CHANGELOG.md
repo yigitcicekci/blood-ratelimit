@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (experimental; unreleased)
+
+- Optional fixed-cardinality metrics with redacted diagnostic outcomes.
+- Independent native verification of the combined API and new metrics.
+- Fixed the upstream Redis/Valkey test-fixture build graph: both binaries now build through a single recursive make invocation, with actionable error logs.
+
+## 0.3.0 (development milestone)
+
+- Atomic multi-budget admission of up to 16 distinct fixed-window and continuous rate budgets, sharing existing single-budget keys.
+- All normal denials leave every budget unchanged; strict preflight and duplicate-key checks before writes.
+- Combined HTTP rejection uses aggregate Retry-After, without false aggregate remaining/reset information.
+- Explicit standalone-only and unexpected runtime failure limitations.
+
 ## 0.2.0 (experimental)
 
 - Backward-compatible fixed-window API and weighted charges against the same counters.

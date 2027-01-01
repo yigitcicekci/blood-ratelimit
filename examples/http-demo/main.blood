@@ -6,6 +6,7 @@ priv layer DemoApp: http.App needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/health", 0)?
         b.add(.Get, "/limited", 1)?
+        b.add(.Get, "/combined", 2)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -21,6 +22,15 @@ priv layer DemoApp: http.App needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std
         let .Ok(c) = connection else { return unavailable() }
         defer c.close()
         let scope = std.sys.Env.var("BLOOD_DEMO_SCOPE") ?? "http-demo"
+        if req.route_id() == 2 {
+            let budgets = [
+                blood_ratelimit.Budget { scope: "$scope:combined", identity: "demo", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 2, window_ms: 60_000 }), weight: 1 },
+                blood_ratelimit.Budget { scope: "$scope:tenant", identity: "demo", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 1, window_ms: 60_000 }), weight: 1 },
+            ]
+            let result = try blood_ratelimit.consume_all(mut c, budgets)
+            if blood_ratelimit_http.rejection_combined(result) is .Some(response) { return response }
+            return http.Response.ok("protected handler ran").with_header("Cache-Control", "no-store")
+        }
         let result = try blood_ratelimit.consume_weighted(mut c, scope, "demo", 1, 60_000, 1)
         if blood_ratelimit_http.rejection(result) is .Some(response) { return response }
         let .Ok(decision) = result else { return unavailable() }
