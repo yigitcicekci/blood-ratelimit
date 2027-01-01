@@ -1,0 +1,11 @@
+Package {
+    name: "load_probe"
+    version: "0.0.1"
+    entry: "load_probe.main"
+    caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "blood_ratelimit", source: .Path { path: "../../pkg/limiter" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+}

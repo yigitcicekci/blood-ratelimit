@@ -1,0 +1,23 @@
+# Roadmap
+
+The project focuses on distributed budgets, not a new general-purpose Redis client or job queue. Official Blood ratelimit is in-process; BloodMQ already exists.
+
+| Milestone | Scope | Acceptance |
+|---|---|---|
+| 0.0.1 | Native Blood fixed-window API, real standalone Redis, typed fail-closed results, TTLs | Native integration tests; separate-process concurrent requests; no silent fallback |
+| 0.1.0 | Supported TLS backend, Valkey parity, repeatable CI, HTTP adapter and release packaging | Certificate and hostname rejection tests, 429/503 and Retry-After tests, real Redis/Valkey matrix, reproducible benchmark |
+| 0.2.0 | Weighted requests and GCRA/token bucket | Property tests for bounds and integer arithmetic plus contention and expiry; compare latency/cost |
+| 0.3.0 | Atomically combine applicable budgets | All-or-nothing quota debit, tenant isolation, explicit cluster slot constraints |
+| 0.4.0 | Optional metrics and redacted diagnostics | No raw actor identifiers, bounded metrics cardinality, resource profiling |
+| 1.0 | Stable public API when Blood and the library are ready | Compatibility and failure-mode review; no promises based on pre-alpha compiler ownership checking |
+
+Do not add distributed locks, idempotency middleware, queueing, dashboards or a framework as part of the initial scope. Reassess later only if concrete users need them.
+
+## First release test requirements
+
+- Invalid input, malformed replies, wrong key state, exact limit under contention.
+- Expiry, clock/TTL boundary, network disconnect and no ambiguous-write replay.
+- Both standalone Redis and Valkey; explicit noeviction/persistence behavior documented.
+- TLS certificate and host validation; no fail-open behavior.
+- HTTP 429 vs 503, reset/Retry-After, typed errors without sensitive details.
+- Real benchmark of request latency, errors, memory, Redis operations. Do not conflate process start time with request latency.

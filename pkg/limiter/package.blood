@@ -1,0 +1,10 @@
+Package {
+    name: "blood_ratelimit"
+    version: "0.0.1"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Fs, .Net, .Random, .Env]
+    deps: [
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+}

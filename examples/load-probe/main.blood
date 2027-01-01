@@ -1,0 +1,17 @@
+namespace load_probe
+
+pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError } {
+    provide { std.sys.Host, tls.Disabled } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let c = redis.Client.connect_url(args[0])?
+        defer c.close()
+        let allowed = 0u64
+        for i in 0..5 {
+            let decision = blood_ratelimit.consume(mut c, args[1], "same", 10, 60_000)?
+            if decision.allowed { allowed += 1 }
+        }
+        std.sys.Stdio.write_out("$allowed\n")?
+        0
+    }
+}

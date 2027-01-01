@@ -1,0 +1,7 @@
+Workspace {
+    members: ["pkg/limiter", "examples/load-probe"]
+    toolchain: "0.0.30"
+    grants: [
+        Grant { via: ["redis", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ]
+}

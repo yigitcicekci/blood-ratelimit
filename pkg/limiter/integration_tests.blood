@@ -1,0 +1,83 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "real Redis shares quota across clients and never extends denied TTL" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let a = redis.Client.connect_url(url)?
+        defer a.close()
+        let b = redis.Client.connect_url(url)?
+        defer b.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let first = consume(mut a, scope, "opaque-identity", 2, 10_000)?
+        let second = consume(mut b, scope, "opaque-identity", 2, 10_000)?
+        let third = consume(mut a, scope, "opaque-identity", 2, 10_000)?
+        assert first.allowed && first.remaining == 1
+        assert second.allowed && second.remaining == 0
+        assert !third.allowed && third.remaining == 0 && third.reset_ms <= second.reset_ms
+        let other = consume(mut a, scope, "different-identity", 2, 10_000)?
+        assert other.allowed && other.remaining == 1
+    }
+}
+
+@tag("integration")
+test "real Redis corrupt or non-expiring state fails closed" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let key = "blood-rl:v1:${scope.len()}:$scope:5:10000:opaque"
+        c.set(key, "1")?
+        let result = try consume(mut c, scope, "opaque", 5, 10000)
+        assert result == .Err(Error.InvalidState)
+        let invalid = try consume(mut c, scope, "opaque", 0, 10000)
+        assert invalid == .Err(Error.InvalidPolicy)
+        let _ = c.del(key)?
+    }
+}
+
+@tag("integration")
+test "real Redis expiry opens a new window" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let first = consume(mut c, scope, "subject", 1, 500)?
+        let second = consume(mut c, scope, "subject", 1, 500)?
+        assert first.allowed && !second.allowed
+        // Wait for the server's own expiry, with a real bounded deadline.
+        let key = "blood-rl:v1:${scope.len()}:$scope:1:500:subject"
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while c.pttl(key)? >= 0 && std.sys.Clock.now() < deadline {
+        }
+        assert c.pttl(key)? == -2
+        let fresh = consume(mut c, scope, "subject", 1, 500)?
+        assert fresh.allowed && fresh.remaining == 0
+    }
+}
+
+@tag("integration")
+test "real disconnected Redis client fails closed" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let a = redis.Client.connect_url(url)?
+        defer a.close()
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        let response = a.cmd_strs(["CLIENT", "ID"])?
+        let .Int(id) = response else {
+            assert false
+            return
+        }
+        let killed = control.cmd_strs(["CLIENT", "KILL", "ID", "$id"])?
+        let .Int(kill_count) = killed else {
+            assert false
+            return
+        }
+        assert kill_count == 1
+        let decision = try consume(mut a, "closed", "subject", 1, 1000)
+        assert decision == .Err(Error.Unavailable)
+    }
+}

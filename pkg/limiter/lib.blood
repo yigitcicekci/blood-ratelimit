@@ -1,0 +1,28 @@
+namespace blood_ratelimit
+
+@derive(Copy, Eq, Show)
+pub struct Decision {
+    pub allowed: bool,
+    pub remaining: u64,
+    pub reset_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidPolicy,
+    InvalidIdentity,
+    Unavailable,
+    InvalidState,
+}
+
+/// Scope and identity are bounded, opaque identifiers, not credentials or raw personal data.
+pub fn consume(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64) -> Decision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if limit == 0 || limit > 1_000_000_000 || window_ms == 0 || window_ms > 86_400_000 {
+        fail .InvalidPolicy
+    }
+    if scope.is_empty() || scope.len() > 64 || identity.is_empty() || identity.len() > 128 {
+        fail .InvalidIdentity
+    }
+    let key = "blood-rl:v1:${scope.len()}:$scope:$limit:$window_ms:$identity"
+    consume_key(mut client, move key, limit, window_ms)?
+}
