@@ -1,8 +1,8 @@
 # Public API and stored-state contract
 
-This v0.9 candidate extends the v0.8 compatibility baseline with an opt-in v5
-exact sliding policy. It is not a declaration that Blood or this library is
-production-ready. The compiler and its standard packages are pinned
+This v0.9 candidate extends the v0.8 compatibility baseline with opt-in v5
+exact sliding and v6 guarded fixed policies. It is not a declaration that
+Blood or this library is production-ready. The compiler and its standard packages are pinned
 to Blood 0.0.30; upstream pre-alpha compatibility and unaudited transport caveats
 still apply. See [operations](OPERATIONS.md) before deploying.
 
@@ -22,6 +22,8 @@ possible and must be documented with an upgrade plan.
 | `consume_sliding` | `SlidingPolicy { limit, window_ms }` and weight; `QuotaDecision` |
 | `consume_exact_sliding`, `peek_exact_sliding` | `ExactSlidingPolicy { limit, window_ms }` and weight; `QuotaDecision` or noncharging `BudgetDecision`; standalone, not part of `BudgetPolicy` |
 | `reset_exact_sliding`, `cluster_slot_exact_sliding` | Authorized exact v5 key deletion (`ResetOutcome`) or pure exact-key slot calculation (`u16`) |
+| `consume_guarded`, `peek_guarded` | `FixedPolicy`, identity and weight; `GuardedDecision { quota: QuotaDecision, blocked_ms }` or `GuardedInspection { quota: BudgetDecision, blocked_ms }`; standalone |
+| `penalize_guarded`, `block_guarded`, `reset_guarded` | Trusted operator penalty/temporary block returns `GuardedState { remaining, window_reset_ms, blocked_ms }`; exact scoped reset of both components returns `ResetOutcome` |
 | `consume_all` | 1–16 distinct `Budget { scope, identity, policy, weight }` values; `CombinedDecision` |
 | `peek`, `peek_all` | Same budget input; `BudgetDecision` or `Inspection`, without charging |
 | `configure_dynamic`, `get_dynamic_policy` | Authorized CAS create/update or read of persistent fixed `DynamicPolicy { revision, limit, window_ms }`; `PolicyUpdate.Applied` / `.Conflict` or policy |
@@ -35,14 +37,14 @@ possible and must be documented with an upgrade plan.
 | HTTP adapter `rejection`, `rejection_combined`, `with_quota` | Optional, no Redis operations; HTTP contract below |
 
 For exact signatures and required capabilities see the
-[core source](../pkg/limiter/lib.blood), [exact sliding source](../pkg/limiter/exact_sliding.blood)
-and [installation](INSTALL.md). See authorized
-[reset](RESET.md), [dynamic](DYNAMIC.md), [exact sliding log](EXACT_SLIDING.md),
+[core source](../pkg/limiter/lib.blood), [exact sliding source](../pkg/limiter/exact_sliding.blood),
+[guarded source](../pkg/limiter/guarded.blood) and [installation](INSTALL.md). See authorized
+[reset](RESET.md), [dynamic](DYNAMIC.md), [exact sliding log](EXACT_SLIDING.md), [guarded fixed windows](GUARDED.md),
 [topology](TOPOLOGY.md) and [metrics](METRICS.md) usage. The core accepts a
 caller-owned upstream
 `redis.Client`; the application controls client lifecycle and thread/task safety.
 
-**Semantics** (existing v1–v4 behavior unchanged from v0.7; v5 is additive):
+**Semantics** (existing v1–v4 behavior unchanged from v0.7; v5/v6 are additive):
 
 - All quota numbers count whole units/points; all time fields are relative
   milliseconds, never Unix timestamps. `Decision` retains the legacy three
@@ -69,6 +71,21 @@ caller-owned upstream
   never write or extend expiry. It uses a separate standalone API, so it cannot
   participate in `consume_all` or `peek_all`. Its slot helper performs pure
   calculation; caller-owned direct routing only. See [v5 bounds and ACLs](EXACT_SLIDING.md).
+- Guarded v6 is a standalone fixed quota with independent block deadline, not
+  part of `BudgetPolicy` or the combined API. Data admission requires both
+  sufficient remaining quota and no active block; blocked results can still
+  report positive remaining. `blocked_ms` is the block remainder;
+  `quota.reset_ms` is the maximum of window and block remainders, and ordinary
+  denial retry is the maximum of the block remainder and window remainder if
+  the weight does not fit. Penalty points (1–1,000,000,000) saturate at the
+  configured limit and cannot extend an active quota window; an absent window
+  starts at Redis TIME. Block duration (1–86,400,000 ms) takes the maximum of
+  existing deadline and now + duration, without charging quota or extending
+  the quota window. Denied/peek never modify state or TTL. Reset clears both
+  components of that exact guarded key. All admin calls are separately
+  authorized, never implicit. Raw Redis credentials with guarded mutation
+  permission are trusted; ACLs cannot distinguish runtime SET/EVAL from
+  admin operations on that key. See [guarded contract](GUARDED.md).
 - Dynamic fixed policy reads the authoritative active revision within the same
   transition; the fixed window is immutable. If a weight formerly valid now
   exceeds a lowered active limit, both consume and peek return
@@ -108,10 +125,14 @@ zero; all numeric policy inputs are validated and bounded.
 | v4 dynamic policy | `blood-rl:v4:policy:<scope_len>:<scope>:<policy_id>` | `revision:limit:window_ms` | persistent, no TTL |
 | v4 dynamic counter | `blood-rl:v4:fixed:<scope_len>:<scope>:<policy_id_len>:<policy_id>:<identity>` | charged count (can exceed a now-lowered limit) | fixed TTL from first charge, no extension |
 | v5 exact sliding | `blood-rl:v5:exact-sliding:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | ordered canonical decimal `timestamp_ms:weight;` entries, same-ms coalesced; ≤ limit entries, ≤ limit × 22 bytes | newest admitted timestamp + window; no extension on denial or peek |
+| v6 guarded fixed | `blood-rl:v6:guarded:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | canonical decimal `last_ms:count:window_end_ms:block_end_ms`; count capped at limit, independent deadlines, ≤ 64 bytes | PEXPIRETIME equals larger active deadline, SET PXAT on mutation, ≤ 24h from mutation; denials and peek do not rewrite |
 
 TTL is managed by Redis. Do not edit it manually. Exact v5 state is separately
 bounded before parsing and rejects detectable impossible histories, noncanonical
-entries, future timestamps and invalid TTL. Detectable inconsistent
+entries, future timestamps and invalid TTL. Guarded v6 validates its canonical
+fields, Redis TIME and exact PEXPIRETIME before mutation. Logically expired
+quota/block components are immediately ignored; the later deadline retains
+the record without refreshing it on denial/peek. Detectable inconsistent
 continuous/sliding TTLs, invalid persisted values and missing expected expiry
 fail closed; a shortened live fixed window cannot be distinguished from natural
 time progression. After expiry or data loss, missing static state and missing
@@ -138,10 +159,11 @@ than silently swapping static policy configuration.
 ## Rolling upgrade and rollback
 
 v0.9 preserves the v0.8/v0.7 v1–v4 data schema, policy semantics, API
-behavior and upstream pins. The v5 exact algorithm is an opt-in new key family;
-older binaries cannot enforce it. Do not silently swap a live v1–v4 quota to v5,
-or let old clients authorize a v5-only path. Coordinate cutover/wait-out or
-migration and rollback explicitly; use the existing policy path during mixed
+behavior and upstream pins. The v5 exact and v6 guarded algorithms are opt-in new key
+families; older binaries lacking the respective policy cannot enforce them.
+Do not silently swap a live existing quota to either new family or let old
+clients authorize a new-only path. Coordinate cutover/wait-out or migration
+and rollback explicitly; use the existing policy path during mixed
 versions unless new-only admission is isolated. The CI fixture builds the
 immutable reviewed v0.7
 source (`3a4bc5cd9e8590c81e3ee1308a11d5a21fe83525`) and the candidate

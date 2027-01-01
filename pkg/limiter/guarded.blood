@@ -1,0 +1,86 @@
+namespace blood_ratelimit
+
+/// Opt-in fixed quota with a separately expiring administrative block.
+/// Existing static, dynamic, sliding and combined budgets are unaffected.
+@derive(Copy, Eq, Show)
+pub struct GuardedState {
+    pub remaining: u64,
+    pub window_reset_ms: u64,
+    pub blocked_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GuardedDecision {
+    pub quota: QuotaDecision,
+    pub blocked_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GuardedInspection {
+    pub quota: BudgetDecision,
+    pub blocked_ms: u64,
+}
+
+/// Charge the caller-owned exact guarded budget, unless blocked or exhausted.
+pub fn consume_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, weight: u64) -> GuardedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if weight == 0 || weight > policy.limit { fail .InvalidPolicy }
+    let key = guarded_key(scope, identity, policy)?
+    let result = guarded_transition(mut client, move key, policy, weight, .Consume)?
+    GuardedDecision {
+        quota: QuotaDecision { allowed: result.eligible, remaining: result.state.remaining, reset_ms: std.num.max(result.state.window_reset_ms, result.state.blocked_ms), retry_after_ms: result.retry_ms },
+        blocked_ms: result.state.blocked_ms,
+    }
+}
+
+/// Read-only snapshot, never an authorization or debit.
+pub fn peek_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, weight: u64) -> GuardedInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if weight == 0 || weight > policy.limit { fail .InvalidPolicy }
+    let key = guarded_key(scope, identity, policy)?
+    let result = guarded_transition(mut client, move key, policy, weight, .Peek)?
+    GuardedInspection {
+        quota: BudgetDecision { eligible: result.eligible, remaining: result.state.remaining, reset_ms: std.num.max(result.state.window_reset_ms, result.state.blocked_ms), retry_after_ms: result.retry_ms },
+        blocked_ms: result.state.blocked_ms,
+    }
+}
+
+/// Trusted operator only. Add a saturating charge, preserving an active window
+/// and block. An absent/expired window starts now, even while blocked.
+pub fn penalize_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, points: u64) -> GuardedState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if points == 0 || points > 1_000_000_000 { fail .InvalidPolicy }
+    let key = guarded_key(scope, identity, policy)?
+    guarded_transition(mut client, move key, policy, points, .Penalize)?.state
+}
+
+/// Trusted operator only. Block from Redis TIME until the larger of the
+/// existing deadline and the requested duration (1 ms through 24 hours).
+pub fn block_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, duration_ms: u64) -> GuardedState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if duration_ms == 0 || duration_ms > 86_400_000 { fail .InvalidPolicy }
+    let key = guarded_key(scope, identity, policy)?
+    guarded_transition(mut client, move key, policy, duration_ms, .Block)?.state
+}
+
+/// Trusted operator only. Clear both the quota and block for one exact guarded
+/// policy and identity. Never blindly retry a lost deletion response.
+pub fn reset_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let key = guarded_key(scope, identity, policy)?
+    reset_guarded_key(mut client, move key)?
+}
+
+priv fn guarded_key(scope: str, identity: str, policy: FixedPolicy) -> str fails { Error } {
+    if policy.limit == 0 || policy.limit > 1_000_000_000 || policy.window_ms == 0 || policy.window_ms > 86_400_000 {
+        fail .InvalidPolicy
+    }
+    validate_identity(scope, identity)?
+    "blood-rl:v6:guarded:${scope.len()}:$scope:${policy.limit}:${policy.window_ms}:$identity"
+}
+
+test "guarded keys preserve exact tenant and identity boundaries" {
+    let policy = FixedPolicy { limit: 10, window_ms: 1000 }
+    assert guarded_key("a:b", "c", policy)? != guarded_key("a", "b:c", policy)?
+    assert guarded_key("a", "x", policy)? != guarded_key("a", "x", FixedPolicy { limit: 11, window_ms: 1000 })?
+    assert guarded_key("tenant", "actor", policy)? != prepare_budget("tenant", "actor", .Fixed(policy), 1)?.key
+    assert (try guarded_key("", "actor", policy)) == .Err(Error.InvalidIdentity)
+    assert (try guarded_key("scope", "", policy)) == .Err(Error.InvalidIdentity)
+    assert (try guarded_key("scope", "actor", FixedPolicy { limit: 0, window_ms: 1000 })) == .Err(Error.InvalidPolicy)
+    assert (try guarded_key("scope", "actor", FixedPolicy { limit: 1, window_ms: 86_400_001 })) == .Err(Error.InvalidPolicy)
+}

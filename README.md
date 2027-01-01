@@ -4,7 +4,7 @@ Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis
 
 ## Packages
 
-- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), sliding window counter, bounded exact sliding log, read-only quota inspection, dynamic fixed-window policies, trusted-administrator reset, atomic multi-budget admission, caller-owned Cluster/Sentinel topology helpers, opt-in metrics and verified TLS connection construction.
+- `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), sliding window counter, bounded exact sliding log, opt-in guarded fixed windows, read-only quota inspection, dynamic fixed-window policies, trusted-administrator reset, atomic multi-budget admission, caller-owned Cluster/Sentinel topology helpers, opt-in metrics and verified TLS connection construction.
 - `blood_ratelimit_http` (`pkg/http_adapter`): optional HTTP response adapter backed by Blood's official HTTP package. The core does not depend on HTTP or a native TLS provider.
 
 ## Install from Git
@@ -123,6 +123,20 @@ If upgrading an ACL-restricted client from earlier code, grant both `EVALSHA` an
 The optional [dynamic fixed-window API](docs/DYNAMIC.md) reads the active centrally stored policy and quota in one operation. Limit changes use a revision-checked administrative update, preserve the same actor counters and cannot silently reset the window. Existing fixed/rate/sliding APIs remain unchanged. Dynamic policies are intentionally limited to fixed windows and are not accepted by the static combined-budget API.
 
 An explicit [trusted-administrator reset](docs/RESET.md) deletes one exact static budget. Never expose it as an unauthenticated/public action. The separate dynamic reset is revision-guarded and never deletes the policy itself; the [exact sliding log reset](docs/EXACT_SLIDING.md) deletes only its own v5 key. No reset may be blindly replayed after an ambiguous write.
+
+### Guarded Fixed Windows (opt-in)
+
+```blood
+let policy = blood_ratelimit.FixedPolicy { limit: 10, window_ms: 60_000 }
+let decision = blood_ratelimit.consume_guarded(mut runtime_client, trusted_scope, opaque_actor, policy, 1)?
+// Separately authorized operator calls only:
+let state = blood_ratelimit.penalize_guarded(mut operator_client, trusted_scope, opaque_actor, policy, 3)?
+let blocked = blood_ratelimit.block_guarded(mut operator_client, trusted_scope, opaque_actor, policy, 120_000)?
+```
+
+The standalone v6 guarded quota stores a bounded fixed-window count and independently expiring block in one exact key. Penalties saturate at the limit and preserve the active quota window; a block can extend, but cannot shorten, an existing block and never charges points or extends the quota window. Admission requires both quota and no active block; remaining quota can still be positive while blocked. Normal denial and read-only peek do not mutate. The stored value is bounded to 64 bytes; Redis TIME and PEXPIRETIME validate the separate deadlines and TTL. Retention is the later deadline, at most 24 hours from each successful mutation. No implicit migration or combined-budget admission is supplied. The trusted operator reset clears both components for only that exact key.
+
+**Operator authorization is application-owned.** Redis credentials able to SET/EVAL on the same guarded key cannot distinguish runtime admission from penalty/block; use a separately authenticated control plane, narrow ACLs and never expose raw Redis access to untrusted requests. Do not automatically penalize failures or replay ambiguous admin operations. See [guarded fixed windows](docs/GUARDED.md) for the trust boundary, behavior, ACLs, failure and rollout details.
 
 ### Explicit Cluster and Sentinel compatibility
 

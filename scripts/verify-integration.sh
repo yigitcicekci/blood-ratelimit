@@ -39,3 +39,7 @@ python3 scripts/response-loss.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --
 mkdir -p build
 blood build load_probe.exact_sliding.main --release -o build/exact-sliding-probe --frozen
 python3 scripts/exact-sliding-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/exact-sliding-probe"
+
+# The v6 guarded fixture owns its own loopback datastore and native probe.
+blood build load_probe.guarded.main --release -o build/guarded-probe --frozen
+python3 scripts/guarded-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/guarded-probe"
