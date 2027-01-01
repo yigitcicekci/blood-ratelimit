@@ -1,7 +1,8 @@
 # Public API and stored-state contract
 
-This is the v0.8 compatibility baseline, not a declaration that Blood or this
-library is production-ready. The compiler and its standard packages are pinned
+This v0.9 candidate extends the v0.8 compatibility baseline with an opt-in v5
+exact sliding policy. It is not a declaration that Blood or this library is
+production-ready. The compiler and its standard packages are pinned
 to Blood 0.0.30; upstream pre-alpha compatibility and unaudited transport caveats
 still apply. See [operations](OPERATIONS.md) before deploying.
 
@@ -19,6 +20,8 @@ possible and must be documented with an upgrade plan.
 | `consume_weighted` | Fixed policy and explicit weight; `QuotaDecision` |
 | `consume_rate` | `RatePolicy { tokens, period_ms, burst }` and weight; `QuotaDecision` |
 | `consume_sliding` | `SlidingPolicy { limit, window_ms }` and weight; `QuotaDecision` |
+| `consume_exact_sliding`, `peek_exact_sliding` | `ExactSlidingPolicy { limit, window_ms }` and weight; `QuotaDecision` or noncharging `BudgetDecision`; standalone, not part of `BudgetPolicy` |
+| `reset_exact_sliding`, `cluster_slot_exact_sliding` | Authorized exact v5 key deletion (`ResetOutcome`) or pure exact-key slot calculation (`u16`) |
 | `consume_all` | 1–16 distinct `Budget { scope, identity, policy, weight }` values; `CombinedDecision` |
 | `peek`, `peek_all` | Same budget input; `BudgetDecision` or `Inspection`, without charging |
 | `configure_dynamic`, `get_dynamic_policy` | Authorized CAS create/update or read of persistent fixed `DynamicPolicy { revision, limit, window_ms }`; `PolicyUpdate.Applied` / `.Conflict` or policy |
@@ -32,12 +35,14 @@ possible and must be documented with an upgrade plan.
 | HTTP adapter `rejection`, `rejection_combined`, `with_quota` | Optional, no Redis operations; HTTP contract below |
 
 For exact signatures and required capabilities see the
-[source](../pkg/limiter/lib.blood) and [installation](INSTALL.md). See authorized
-[reset](RESET.md), [dynamic](DYNAMIC.md), [topology](TOPOLOGY.md) and
-[metrics](METRICS.md) usage. The core accepts a caller-owned upstream
+[core source](../pkg/limiter/lib.blood), [exact sliding source](../pkg/limiter/exact_sliding.blood)
+and [installation](INSTALL.md). See authorized
+[reset](RESET.md), [dynamic](DYNAMIC.md), [exact sliding log](EXACT_SLIDING.md),
+[topology](TOPOLOGY.md) and [metrics](METRICS.md) usage. The core accepts a
+caller-owned upstream
 `redis.Client`; the application controls client lifecycle and thread/task safety.
 
-**Semantics** (unchanged from v0.7):
+**Semantics** (existing v1–v4 behavior unchanged from v0.7; v5 is additive):
 
 - All quota numbers count whole units/points; all time fields are relative
   milliseconds, never Unix timestamps. `Decision` retains the legacy three
@@ -55,6 +60,15 @@ For exact signatures and required capabilities see the
   error is not transaction rollback. A read-only peek verifies available quota
   but never authorizes an action or extends/creates quota state. The read-only
   command may populate the datastore's script cache.
+- Exact sliding counts whole-unit events in the Redis-time millisecond window
+  `(now - window_ms, now]`. Limit 1–1,024, window 1–86,400,000 ms, positive
+  weight ≤ limit. Equal timestamps merge; remaining is available quota after
+  admission or as inspected/denied, reset is time until the newest live event
+  expires (zero when empty), and retry on ordinary denial is the positive time
+  until enough oldest weight expires. Denial and read-only peek
+  never write or extend expiry. It uses a separate standalone API, so it cannot
+  participate in `consume_all` or `peek_all`. Its slot helper performs pure
+  calculation; caller-owned direct routing only. See [v5 bounds and ACLs](EXACT_SLIDING.md).
 - Dynamic fixed policy reads the authoritative active revision within the same
   transition; the fixed window is immutable. If a weight formerly valid now
   exceeds a lowered active limit, both consume and peek return
@@ -93,8 +107,11 @@ zero; all numeric policy inputs are validated and bounded.
 | v3 static sliding | `blood-rl:v3:sliding:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | `last_ms:previous:current`; last_ms Redis time | Until current and previous epoch buckets no longer contribute; <= 2 windows |
 | v4 dynamic policy | `blood-rl:v4:policy:<scope_len>:<scope>:<policy_id>` | `revision:limit:window_ms` | persistent, no TTL |
 | v4 dynamic counter | `blood-rl:v4:fixed:<scope_len>:<scope>:<policy_id_len>:<policy_id>:<identity>` | charged count (can exceed a now-lowered limit) | fixed TTL from first charge, no extension |
+| v5 exact sliding | `blood-rl:v5:exact-sliding:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | ordered canonical decimal `timestamp_ms:weight;` entries, same-ms coalesced; ≤ limit entries, ≤ limit × 22 bytes | newest admitted timestamp + window; no extension on denial or peek |
 
-TTL is managed by Redis. Do not edit it manually. Detectable inconsistent
+TTL is managed by Redis. Do not edit it manually. Exact v5 state is separately
+bounded before parsing and rejects detectable impossible histories, noncanonical
+entries, future timestamps and invalid TTL. Detectable inconsistent
 continuous/sliding TTLs, invalid persisted values and missing expected expiry
 fail closed; a shortened live fixed window cannot be distinguished from natural
 time progression. After expiry or data loss, missing static state and missing
@@ -120,8 +137,13 @@ than silently swapping static policy configuration.
 
 ## Rolling upgrade and rollback
 
-v0.8 deliberately preserves the v0.7 data schema, policy semantics, API
-behavior and upstream pins. The CI fixture builds the immutable reviewed v0.7
+v0.9 preserves the v0.8/v0.7 v1–v4 data schema, policy semantics, API
+behavior and upstream pins. The v5 exact algorithm is an opt-in new key family;
+older binaries cannot enforce it. Do not silently swap a live v1–v4 quota to v5,
+or let old clients authorize a v5-only path. Coordinate cutover/wait-out or
+migration and rollback explicitly; use the existing policy path during mixed
+versions unless new-only admission is isolated. The CI fixture builds the
+immutable reviewed v0.7
 source (`3a4bc5cd9e8590c81e3ee1308a11d5a21fe83525`) and the candidate
 separately. On each owned Redis/Valkey instance it seeds real old state,
 adopts it with the candidate, rolls back to the old client, checks exact stored

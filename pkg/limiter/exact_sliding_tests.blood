@@ -1,0 +1,204 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "exact sliding weighted admissions and peeks use a separate key with precise TTL and reset" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = ExactSlidingPolicy { limit: 8, window_ms: 60_000 }
+        let key = exact_sliding_key(scope, "actor", policy, 1)?
+        let other = exact_sliding_key(scope, "other", policy, 1)?
+        let approximate_key = "blood-rl:v3:sliding:${scope.len()}:$scope:8:60000:actor"
+        assert peek_exact_sliding(mut c, scope, "actor", policy, 8)? == BudgetDecision { eligible: true, remaining: 8, reset_ms: 0, retry_after_ms: 0 }
+        assert c.pttl(key)? == -2
+        assert consume_exact_sliding(mut c, scope, "actor", policy, 3)? == QuotaDecision { allowed: true, remaining: 5, reset_ms: 60_000, retry_after_ms: 0 }
+        assert consume_exact_sliding(mut c, scope, "actor", policy, 5)? == QuotaDecision { allowed: true, remaining: 0, reset_ms: 60_000, retry_after_ms: 0 }
+        let stored = c.get_str(key)?
+        let ttl = c.pttl(key)?
+        let denied = consume_exact_sliding(mut c, scope, "actor", policy, 6)?
+        assert !denied.allowed && denied.remaining == 0 && denied.retry_after_ms == denied.reset_ms
+        let snapshot = peek_exact_sliding(mut c, scope, "actor", policy, 1)?
+        assert !snapshot.eligible && snapshot.remaining == 0 && snapshot.retry_after_ms > 0
+        assert c.get_str(key)? == stored && c.pttl(key)? <= ttl
+        assert consume_sliding(mut c, scope, "actor", SlidingPolicy { limit: 8, window_ms: 60_000 }, 8)?.allowed
+        let approx = c.get_str(approximate_key)?
+        assert approx.is_some()
+        assert consume_exact_sliding(mut c, scope, "other", policy, 1)?.allowed
+        let untouched = c.get_str(other)?
+        assert reset_exact_sliding(mut c, scope, "actor", policy)? == .Deleted
+        assert reset_exact_sliding(mut c, scope, "actor", policy)? == .Missing
+        assert c.pttl(key)? == -2 && c.get_str(other)? == untouched && c.get_str(approximate_key)? == approx
+        assert consume_exact_sliding(mut c, scope, "actor", policy, 8)?.allowed
+        assert reset_exact_sliding(mut c, scope, "actor", policy)? == .Deleted
+        let _ = c.del(other)?
+        let _ = c.del(approximate_key)?
+    }
+}
+
+@tag("integration")
+test "exact sliding prunes expired events precisely and retry finds the needed cumulative weight" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = ExactSlidingPolicy { limit: 10, window_ms: 60_000 }
+        let key = exact_sliding_key(scope, "actor", policy, 1)?
+        // Timestamp exactly at the open left boundary at fixture creation.
+        // It was still live relative to the last admitted timestamp.
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);local state=string.format('%.0f:2;%.0f:3;%.0f:4;',now-60000,now-10000,now-2000);return redis.call('SET',KEYS[1],state,'PX',58000)", [key.clone()], [])?
+        let stored = c.get_str(key)?
+        let ttl = c.pttl(key)?
+        let peek_small = peek_exact_sliding(mut c, scope, "actor", policy, 4)?
+        assert !peek_small.eligible && peek_small.remaining == 3 && peek_small.retry_after_ms + 8000 == peek_small.reset_ms
+        let peek_large = peek_exact_sliding(mut c, scope, "actor", policy, 7)?
+        assert !peek_large.eligible && peek_large.remaining == 3 && peek_large.retry_after_ms == peek_large.reset_ms
+        assert c.get_str(key)? == stored && c.pttl(key)? <= ttl
+        let admitted = consume_exact_sliding(mut c, scope, "actor", policy, 3)?
+        assert admitted.allowed && admitted.remaining == 0 && admitted.reset_ms == 60_000
+        let .Some(raw) = c.get_str(key)? else {
+            assert false
+            return
+        }
+        // A successful admission prunes the expired entry before appending.
+        let events = raw.split(";")
+        assert events.len() == 4 && events[3].is_empty()
+        assert events[0].ends_with(":3") && events[1].ends_with(":4") && events[2].ends_with(":3")
+        assert c.pttl(key)? > ttl
+        let denied_again = consume_exact_sliding(mut c, scope, "actor", policy, 1)?
+        assert !denied_again.allowed && denied_again.remaining == 0 && denied_again.retry_after_ms < denied_again.reset_ms
+        assert c.get_str(key)? == .Some(raw)
+        let _ = c.del(key)?
+    }
+}
+
+@tag("integration")
+test "exact sliding rejects oversized malformed future noncanonical or invalid TTL state" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = ExactSlidingPolicy { limit: 4, window_ms: 60_000 }
+        let key = exact_sliding_key(scope, "actor", policy, 1)?
+        for malformed in ["", "garbage", "01:1;", "1:01;", "1:0;", "1:5;", "1:1;1:1;", "2:1;1:1;", "1:3;2:2;", "1:1;60001:1;", "1:1", "1:1;garbage", "1:1;;", "9007199254740990:1;"] {
+            c.set_ex(key, malformed, 60)?
+            let stored = c.get_str(key)?
+            assert (try peek_exact_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+            assert (try consume_exact_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+            assert c.get_str(key)? == stored
+        }
+        // Isolate shape/history defects with real recent timestamps and the
+        // otherwise-correct expiry of the newest event; a stale TTL alone must
+        // not be the reason these malformed states fail.
+        for defect in ["duplicate", "out_of_order", "too_many_units", "too_old_at_write", "leading_zero_stamp", "leading_zero_weight", "zero_weight", "garbage_prefix"] {
+            let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);local n=string.format('%.0f',now);local p=string.format('%.0f',now-1);local o=ARGV[1];local s;if o=='duplicate' then s=n..':1;'..n..':1;' elseif o=='out_of_order' then s=p..':1;'..string.format('%.0f',now-2)..':1;'..n..':1;' elseif o=='too_many_units' then s=p..':3;'..n..':2;' elseif o=='too_old_at_write' then s=string.format('%.0f',now-60000)..':1;'..n..':1;' elseif o=='leading_zero_stamp' then s='0'..p..':1;'..n..':1;' elseif o=='leading_zero_weight' then s=p..':01;'..n..':1;' elseif o=='zero_weight' then s=p..':0;'..n..':1;' else s='!'..p..':1;'..n..':1;' end;return redis.call('SET',KEYS[1],s,'PX',60000)", [key.clone()], [defect.clone()])?
+            let malformed = c.get_str(key)?
+            assert (try peek_exact_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+            assert (try consume_exact_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+            assert c.get_str(key)? == malformed
+        }
+        let _ = c.eval("return redis.call('SET',KEYS[1],string.rep('1',89),'PX',60000)", [key.clone()], [])?
+        assert (try consume_exact_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        for expiry in ["0", "1000", "61000", "70000"] {
+            let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);local s=string.format('%.0f:1;',now);if ARGV[1]=='0' then return redis.call('SET',KEYS[1],s) end;return redis.call('SET',KEYS[1],s,'PX',ARGV[1])", [key.clone()], [expiry.clone()])?
+            assert (try peek_exact_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        }
+        let _ = c.del(key)?
+        let _ = c.cmd_strs(["LPUSH", key.clone(), "not-a-string"])?
+        assert (try peek_exact_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.Unavailable)
+        assert reset_exact_sliding(mut c, scope, "actor", policy)? == .Deleted
+    }
+}
+
+@tag("integration")
+test "exact sliding expires at newest admission window and peek preserves expiry" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = ExactSlidingPolicy { limit: 2, window_ms: 500 }
+        let key = exact_sliding_key(scope, "actor", policy, 1)?
+        assert consume_exact_sliding(mut c, scope, "actor", policy, 2)?.allowed
+        let ttl = c.pttl(key)?
+        let raw = c.get_str(key)?
+        assert !peek_exact_sliding(mut c, scope, "actor", policy, 1)?.eligible
+        assert c.get_str(key)? == raw && c.pttl(key)? <= ttl
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while c.pttl(key)? >= 0 && std.sys.Clock.now() < deadline {}
+        assert c.pttl(key)? == -2
+        assert peek_exact_sliding(mut c, scope, "actor", policy, 2)? == BudgetDecision { eligible: true, remaining: 2, reset_ms: 0, retry_after_ms: 0 }
+        assert c.pttl(key)? == -2
+        assert consume_exact_sliding(mut c, scope, "actor", policy, 2)?.allowed
+        let _ = c.del(key)?
+    }
+}
+
+@tag("integration")
+test "exact sliding ACL read-only and authorized reset are enforced on precise keys" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let reader = "exact-reader-$scope"
+        let policy = ExactSlidingPolicy { limit: 4, window_ms: 60_000 }
+        let key = exact_sliding_key(scope, "actor", policy, 1)?
+        let other = exact_sliding_key(scope, "other", policy, 1)?
+        let _ = control.cmd_strs(["ACL", "SETUSER", reader.clone(), "reset", "on", ">fixture-password", "+eval_ro", "+evalsha_ro", "+strlen", "+get", "+pttl", "+time", "%R~$key"])?
+        let _ = c.cmd_strs(["AUTH", reader.clone(), "fixture-password"])?
+        assert peek_exact_sliding(mut c, scope, "actor", policy, 1)?.remaining == 4
+        assert (try consume_exact_sliding(mut c, scope, "actor", policy, 1)) == .Err(Error.Unavailable)
+        assert control.pttl(key)? == -2
+        assert consume_exact_sliding(mut control, scope, "actor", policy, 1)?.allowed
+        let stored = control.get_str(key)?
+        assert peek_exact_sliding(mut c, scope, "actor", policy, 1)?.remaining == 3
+        assert control.get_str(key)? == stored
+        assert (try peek_exact_sliding(mut c, scope, "other", policy, 1)) == .Err(Error.Unavailable)
+        assert (try reset_exact_sliding(mut c, scope, "actor", policy)) == .Err(Error.Unavailable)
+        let _ = control.cmd_strs(["ACL", "DELUSER", reader])?
+        let operator = "exact-operator-$scope"
+        let admin = redis.Client.connect_url(url)?
+        defer admin.close()
+        let _ = control.cmd_strs(["ACL", "SETUSER", operator.clone(), "reset", "on", ">fixture-password", "+del", "~$key"])?
+        let _ = admin.cmd_strs(["AUTH", operator.clone(), "fixture-password"])?
+        assert consume_exact_sliding(mut control, scope, "other", policy, 1)?.allowed
+        let untouched = control.get_str(other)?
+        assert (try reset_exact_sliding(mut admin, scope, "other", policy)) == .Err(Error.Unavailable)
+        assert reset_exact_sliding(mut admin, scope, "actor", policy)? == .Deleted
+        assert control.pttl(key)? == -2 && control.get_str(other)? == untouched
+        let _ = control.cmd_strs(["ACL", "DELUSER", operator])?
+        let _ = control.del(other)?
+    }
+}
+
+@tag("integration")
+test "exact sliding handles maximal valid bounded weighted history without state growth on denial" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = ExactSlidingPolicy { limit: 1024, window_ms: 60_000 }
+        let key = exact_sliding_key(scope, "actor", policy, 1)?
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);local rows={};for i=1023,0,-1 do rows[#rows+1]=string.format('%.0f:1;',now-i) end;return redis.call('SET',KEYS[1],table.concat(rows),'PX',60000)", [key.clone()], [])?
+        let stored = c.get_str(key)?
+        let ttl = c.pttl(key)?
+        let denied = consume_exact_sliding(mut c, scope, "actor", policy, 1)?
+        assert !denied.allowed && denied.remaining == 0 && denied.retry_after_ms + 1023 == denied.reset_ms
+        let all = peek_exact_sliding(mut c, scope, "actor", policy, 1024)?
+        assert !all.eligible && all.remaining == 0 && all.retry_after_ms == all.reset_ms
+        assert c.get_str(key)? == stored && c.pttl(key)? <= ttl
+        let .Some(raw) = stored else {
+            assert false
+            return
+        }
+        assert raw.len() <= 22_528
+        assert reset_exact_sliding(mut c, scope, "actor", policy)? == .Deleted
+    }
+}

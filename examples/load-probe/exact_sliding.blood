@@ -1,0 +1,65 @@
+namespace load_probe.exact_sliding
+
+@derive(std.Json)
+priv struct Report {
+    status: str,
+    allowed: bool,
+    remaining: u64,
+    reset_ms: u64,
+    retry_after_ms: u64,
+    count: u64,
+}
+
+priv fn failure(error: blood_ratelimit.Error) -> Report {
+    let status = match error {
+        .InvalidIdentity => "invalid_identity",
+        .InvalidPolicy => "invalid_policy",
+        .InvalidState => "invalid_state",
+        .Unavailable => "unavailable",
+    }
+    Report { status, allowed: false, remaining: 0, reset_ms: 0, retry_after_ms: 0, count: 0 }
+}
+
+priv fn report(eligible: bool, remaining: u64, reset_ms: u64, retry_after_ms: u64, count: u64) -> Report {
+    Report { status: "ok", allowed: eligible, remaining, reset_ms, retry_after_ms, count }
+}
+
+pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, tls.Disabled } {
+        let args = std.os.args()
+        if args.len() != 6 { return 2 }
+        let c = redis.Client.connect_url(args[0])?
+        defer c.close()
+        let scope = args[1]
+        let mode = args[2]
+        let weight = std.num.parse_u64(args[3])?
+        let policy = blood_ratelimit.ExactSlidingPolicy { limit: std.num.parse_u64(args[4])?, window_ms: std.num.parse_u64(args[5])? }
+        let result = if mode == "consume" {
+            match (try blood_ratelimit.consume_exact_sliding(mut c, scope, "same", policy, weight)) {
+                .Ok(d) => report(d.allowed, d.remaining, d.reset_ms, d.retry_after_ms, 1),
+                .Err(error) => failure(error),
+            }
+        } else if mode == "peek" {
+            match (try blood_ratelimit.peek_exact_sliding(mut c, scope, "same", policy, weight)) {
+                .Ok(d) => report(d.eligible, d.remaining, d.reset_ms, d.retry_after_ms, 1),
+                .Err(error) => failure(error),
+            }
+        } else if mode == "reset" {
+            match (try blood_ratelimit.reset_exact_sliding(mut c, scope, "same", policy)) {
+                .Ok(d) => report(d == .Deleted, 0, 0, 0, 1),
+                .Err(error) => failure(error),
+            }
+        } else if mode == "fill" {
+            // A bounded native process creates fast same-ms operations without
+            // synthetic clocks, mocked script results, or fabricated state.
+            if weight != 1 || policy.limit < 256 { return 2 }
+            let count = 0u64
+            for _ in 0..256 {
+                if blood_ratelimit.consume_exact_sliding(mut c, scope, "same", policy, 1)?.allowed { count += 1 }
+            }
+            report(count == 256, 0, 0, 0, count)
+        } else { return 2 }
+        std.sys.Stdio.write_out(std.json.encode(result))?
+        if result.status == "ok" { 0 } else { 3 }
+    }
+}

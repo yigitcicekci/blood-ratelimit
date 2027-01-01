@@ -1,6 +1,6 @@
 # Installation
 
-`blood_ratelimit` and `blood_ratelimit_http` are source packages. They are not a compiled executable or a registry upload. Use Blood 0.0.30 and an immutable revision, plus a supported native compiler if running native tests or building an application. These manifests are the same capability layout verified by [the standalone consumer smoke test](../scripts/consumer-smoke.sh). Replace every `REVIEWED_COMMIT_SHA` placeholder with the same full, reviewed Git commit SHA (the commit of the release tag when published).
+The v0.9.0 experimental candidate's `blood_ratelimit` and `blood_ratelimit_http` are source packages. They are not a compiled executable or a registry upload. No v0.9.0 release tag is implied; install the exact reviewed commit until it exists. Use Blood 0.0.30 and an immutable revision, plus a supported native compiler if running native tests or building an application. These manifests are the same capability layout verified by [the standalone consumer smoke test](../scripts/consumer-smoke.sh). Replace every `REVIEWED_COMMIT_SHA` placeholder with the same full, reviewed Git commit SHA (the commit of the release tag when published).
 
 ## Core only
 
@@ -58,6 +58,8 @@ test "external core imports and metrics" {
     let policy = blood_ratelimit.RatePolicy { tokens: 10, period_ms: 1000, burst: 20 }
     let decision = blood_ratelimit.QuotaDecision { allowed: true, remaining: 19, reset_ms: 100, retry_after_ms: 0 }
     assert policy.burst == 20 && decision.allowed
+    let exact = blood_ratelimit.ExactSlidingPolicy { limit: 50, window_ms: 60_000 }
+    assert blood_ratelimit.cluster_slot_exact_sliding("{tenant}:api", "opaque", exact)? == 14419
     let metrics = blood_ratelimit.Metrics.new()
     metrics.record(blood_ratelimit.MetricOutcome.from_quota(.Ok(decision)))
     assert metrics.count(.Allowed) == 1
