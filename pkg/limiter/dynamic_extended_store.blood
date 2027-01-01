@@ -18,10 +18,10 @@ local function valid(kind, limit, period, rate)
   return kind == 2 and rate == 0 and period <= 43200000
 end
 
+if redis.call('STRLEN', KEYS[1]) > 80 then return {-1} end
 local raw = redis.call('GET', KEYS[1])
 local revision, kind, limit, period, rate
 if raw then
-  if #raw > 80 then return {-1} end
   local a,b,c,d,e = string.match(raw, '^(%d+):(%d+):(%d+):(%d+):(%d+)$')
   revision,kind,limit,period,rate = number(a),number(b),number(c),number(d),number(e)
   if not revision or revision < 1 or revision > 1000000000 or
@@ -56,8 +56,8 @@ if not weight or weight < 1 or weight > limit then return {-2} end
 local result = redis.call('TIME')
 local now = tonumber(result[1]) * 1000 + math.floor(tonumber(result[2]) / 1000)
 if now < 0 or now > 9007199254740991 then return {-1} end
+if redis.call('STRLEN',KEYS[2]) > 80 then return {-1} end
 local value = redis.call('GET',KEYS[2])
-if value and #value > 80 then return {-1} end
 local capacity = limit * period
 local charge = weight * period
 local remaining, reset, retry
@@ -130,7 +130,7 @@ end
 return {1,revision,kind,limit,period,rate,eligible,remaining,reset,retry}
 """
 
-priv const DYNAMIC_EXTENDED_SHA: str = "f47f6b392b2cddd0d5853e594fd0b726fcac5be9"
+priv const DYNAMIC_EXTENDED_SHA: str = "6f0914998aa7ec5c4f643b32d99be3e38a0efe1d"
 
 priv fn configure_extended_key(mut client: redis.Client, move key: str, expected: u64, fields: ExtendedFields) -> ExtendedPolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
     let reply = run_script(mut client, DYNAMIC_EXTENDED, DYNAMIC_EXTENDED_SHA, [key],
@@ -209,6 +209,38 @@ priv fn decode_extended_quota(reply: redis.Value, weight: u64, commit: bool) -> 
         if delay != 0 || (commit && (rem > fields.limit - weight || horizon == 0)) ||
             (!commit && rem < weight) { fail .InvalidState }
     } else if rem >= weight || delay == 0 {
+        fail .InvalidState
+    }
+    if fields.kind == 1 {
+        // Require feasible integer debt for the reported whole-token count,
+        // exact ceil-based reset/retry and operation. Historical debt can
+        // exceed today's burst only on non-admitting snapshots.
+        let cap = fields.limit * fields.period
+        let historical_max = std.num.min(1_000_000 * fields.period, fields.rate * 86_400_000)
+        let low = if rem == fields.limit { 0u64 } else { (fields.limit - rem - 1) * fields.period + 1 }
+        let high = if rem == 0 { historical_max } else { (fields.limit - rem) * fields.period }
+        if horizon == 0 {
+            high = 0
+        } else {
+            low = std.num.max(low, (horizon - 1) * fields.rate + 1)
+            high = std.num.min(high, horizon * fields.rate)
+        }
+        if eligible == 1 {
+            if commit {
+                low = std.num.max(low, weight * fields.period)
+                high = std.num.min(high, cap)
+            } else {
+                high = std.num.min(high, cap - weight * fields.period)
+            }
+        } else {
+            let base = cap - weight * fields.period
+            low = std.num.max(low, base + (delay - 1) * fields.rate + 1)
+            high = std.num.min(high, base + delay * fields.rate)
+        }
+        if low > high { fail .InvalidState }
+    } else if commit && eligible == 1 && horizon <= fields.period {
+        // An admitted sliding current bucket remains for period + left,
+        // where left is always at least one millisecond.
         fail .InvalidState
     }
     DynamicExtendedInspection { policy, quota: BudgetDecision { eligible: eligible == 1, remaining: rem, reset_ms: horizon, retry_after_ms: delay } }

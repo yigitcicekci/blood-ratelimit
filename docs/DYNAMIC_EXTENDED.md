@@ -105,7 +105,9 @@ write retry.
 | same v7 actor-key form (sliding) | `last_ms:previous:current:writer_limit` | until both epoch buckets expire, <=2 windows |
 
 All stored numbers are canonical unsigned decimal; timestamps use Redis TIME
-milliseconds. Policy and actor state are validated within a single script. An
+milliseconds. Policy and actor state are validated within a single script.
+A read-only STRLEN preflight rejects oversized corrupt strings (>80 bytes) before
+GET materializes them; authorized reset intentionally does not read actor state. An
 unexpected missing/expiring/malformed policy, corrupt or inconsistent actor
 state/TTL, unsupported request or terminal datastore failure is fail-closed.
 The same-key policy type cannot change. Existing actor counter absence cannot
@@ -114,7 +116,7 @@ metadata is validation, not authentication or a durable audit ledger. Never
 silently recreate a missing control-plane policy after restore.
 
 Use separate authorized control-plane and data-plane connections. Grant
-read-only inspection EVALSHA_RO/EVAL_RO and GET/PTTL/TIME against exact scoped
+read-only inspection EVALSHA_RO/EVAL_RO and STRLEN/GET/PTTL/TIME against exact scoped
 keys; runtime admission EVALSHA/EVAL plus SET on the actor counter, never SET on
 policy or DEL. A runtime ACL selector can allow script declaration of both keys
 while granting actual SET only on approved counters. The app remains responsible

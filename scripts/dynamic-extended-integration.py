@@ -212,6 +212,7 @@ def main():
                             errors = []
                             lock = threading.Lock()
                             dropped = threading.Event()
+                            client_done = threading.Event()
                             committed_at = [0.0]
                             target_command = b"EVAL" if cold else b"EVALSHA"
 
@@ -245,7 +246,8 @@ def main():
                                                                     "Expected committed revision update")
                                                         dropped.set()
                                                         if failure == "timeout":
-                                                            time.sleep(0.8)
+                                                            if not client_done.wait(timeout=12):
+                                                                raise RuntimeError("Client did not finish after withheld response")
                                                             continue
                                                         return
                                                     self.request.sendall(reply)
@@ -256,23 +258,26 @@ def main():
                                             errors.append(f"{type(exc).__name__}: {exc}")
 
                             class Proxy(socketserver.ThreadingTCPServer):
-                                daemon_threads = True
+                                daemon_threads = False
                                 allow_reuse_address = True
 
                             with Proxy(("127.0.0.1", 0), Relay) as proxy:
-                                threading.Thread(target=proxy.serve_forever, daemon=True).start()
+                                flow = threading.Thread(target=proxy.serve_forever, daemon=True)
+                                flow.start()
                                 pp = proxy.server_address[1]
                                 read_timeout_ms = 250 if failure == "timeout" else 5000
                                 target = (f"redis://default:{password}@127.0.0.1:{pp}/0"
                                           f"?connect_timeout_ms=1000&read_timeout_ms={read_timeout_ms}&write_timeout_ms=1000")
-                                outcome = probe(target, scope, mode)
-                                # A reset relay performs independent native admissions
-                                # after commit. Under scheduling contention, the
-                                # failed caller may exit before that relay finishes.
-                                dropped.wait(timeout=5)
-                                time.sleep(0.9 if failure == "timeout" else 0.1)
-                                proxy.shutdown()
-                            require(not errors and dropped.is_set() and outcome.returncode > 0,
+                                try:
+                                    outcome = probe(target, scope, mode, "must-unavailable")
+                                finally:
+                                    client_done.set()
+                                    proxy.shutdown()
+                                    flow.join(timeout=5)
+                            # Bounded non-daemon handlers have joined; count all
+                            # attempts, including any delayed retry connections.
+                            require(not errors and dropped.is_set() and outcome.returncode == 0
+                                    and outcome.stdout.strip() == "Unavailable",
                                     f"Committed response-loss fixture failed: {algorithm} {operation} {cache} {failure}: "
                                     f"exit={outcome.returncode}, dropped={dropped.is_set()}, commands={records}, errors={errors}")
                             require(records.count("EVALSHA") == 1 and records.count("EVAL") == (1 if cold else 0),
@@ -287,7 +292,7 @@ def main():
                                 # rate timestamp precedes observed response by a few ms.
                                 expect_counter(algorithm, scope, 1 if operation == "consume" else 5,
                                                10, committed_at[0] - 0.01)
-                            print(f"{algorithm}/{operation}/{cache}/{failure}: committed mutation, failed client, no replay and exact final state", flush=True)
+                            print(f"{algorithm}/{operation}/{cache}/{failure}: committed mutation, typed Unavailable, no replay and exact final state", flush=True)
         finally:
             if server.poll() is None:
                 server.terminate()

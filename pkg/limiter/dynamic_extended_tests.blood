@@ -264,12 +264,26 @@ test "extended dynamic exact reset and runtime ACL do not touch old v4 or policy
         let _ = operator.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password",
             "(+eval +evalsha ~$policy_key ~$key)",
             "(+eval_ro +evalsha_ro %R~$policy_key %R~$key)",
-            "(+get +pttl +time %R~$policy_key %R~$key)",
+            "(+strlen +get +pttl +time %R~$policy_key %R~$key)",
             "(+set ~$key)"] )?
         let _ = data.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
         assert get_dynamic_extended_policy(mut data, scope, "api")?.revision == 1
         assert peek_dynamic_extended(mut data, scope, "api", "actor", 1)?.quota.remaining == 10
         assert operator.pttl(key)? == -2
+        let oversized = "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+        operator.set(policy_key, oversized)?
+        assert (try get_dynamic_extended_policy(mut data, scope, "api")) == .Err(Error.InvalidState)
+        assert (try peek_dynamic_extended(mut data, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert (try consume_dynamic_extended(mut data, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert (try configure_dynamic_extended(mut operator, scope, "api", 1, policy)) == .Err(Error.InvalidState)
+        assert (try reset_dynamic_extended(mut operator, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert operator.get_str(policy_key)? == .Some(oversized.clone()) && operator.pttl(key)? == -2
+        operator.set(policy_key, "1:1:10:60000:1")?
+        operator.set_ex(key, oversized, 60)?
+        assert (try peek_dynamic_extended(mut data, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert (try consume_dynamic_extended(mut data, scope, "api", "actor", 1)) == .Err(Error.InvalidState)
+        assert operator.get_str(key)? == .Some(oversized)
+        assert reset_dynamic_extended(mut operator, scope, "api", "actor", 1)? == .Applied(true)
         assert consume_dynamic_extended(mut data, scope, "api", "actor", 3)?.quota.allowed
         assert (try configure_dynamic_extended(mut data, scope, "api", 1, policy)) == .Err(Error.Unavailable)
         assert (try data.cmd_strs(["SET", policy_key.clone(), "2:1:100:60000:1"])).is_err()
@@ -290,7 +304,19 @@ test "extended policy decoder bounds historical quota response and rejects malfo
     assert (try decode_extended_policy([.Int(1), .Int(1), .Int(3), .Int(1), .Int(1), .Int(0)])) == .Err(Error.InvalidState)
     let impossible: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(0), .Int(0), .Int(400_000), .Int(0)])
     assert (try decode_extended_quota(impossible, 1, false)) == .Err(Error.InvalidState)
-    let lower: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(0), .Int(0), .Int(400_000), .Int(200_000)])
+    let lower: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(0), .Int(0), .Int(400_000), .Int(340_000)])
     let snapshot = decode_extended_quota(lower, 1, false)?
     assert !snapshot.quota.eligible && snapshot.quota.reset_ms > 120_000
+    let short_rate: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(1), .Int(1), .Int(1), .Int(0)])
+    assert (try decode_extended_quota(short_rate, 1, true)) == .Err(Error.InvalidState)
+    let valid_rate: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(1), .Int(1), .Int(60_000), .Int(0)])
+    assert decode_extended_quota(valid_rate, 1, true)?.quota.eligible
+    let invalid_retry: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(0), .Int(0), .Int(400_000), .Int(200_000)])
+    assert (try decode_extended_quota(invalid_retry, 1, false)) == .Err(Error.InvalidState)
+    let impossible_peek: redis.Value = .Array([.Int(1), .Int(2), .Int(1), .Int(2), .Int(60_000), .Int(1), .Int(1), .Int(1), .Int(60_001), .Int(0)])
+    assert (try decode_extended_quota(impossible_peek, 1, false)) == .Err(Error.InvalidState)
+    let short_slide: redis.Value = .Array([.Int(1), .Int(2), .Int(2), .Int(2), .Int(60_000), .Int(0), .Int(1), .Int(1), .Int(60_000), .Int(0)])
+    assert (try decode_extended_quota(short_slide, 1, true)) == .Err(Error.InvalidState)
+    let valid_slide: redis.Value = .Array([.Int(1), .Int(2), .Int(2), .Int(2), .Int(60_000), .Int(0), .Int(1), .Int(1), .Int(60_001), .Int(0)])
+    assert decode_extended_quota(valid_slide, 1, true)?.quota.eligible
 }

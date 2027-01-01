@@ -3,7 +3,9 @@ namespace load_probe.dynamic_extended
 pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError } {
     provide { std.sys.Host, tls.Disabled } {
         let args = std.os.args()
-        if args.len() != 3 && args.len() != 5 { return 2 }
+        if args.len() != 3 && args.len() != 4 && args.len() != 5 { return 2 }
+        let loss = args.len() == 4
+        if loss && args[3] != "must-unavailable" { return 2 }
         let scope = args[1]
         let mode = args[2]
         let client = redis.Client.connect_url(args[0])?
@@ -24,6 +26,12 @@ pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError 
             }
             let revision = if step { std.num.parse_u64(args[3]) ?? 0 } else { if update { 1u64 } else { 0u64 } }
             if step && revision == 0 { return 2 }
+            if loss {
+                let result = try blood_ratelimit.configure_dynamic_extended(mut client, scope, "same", revision, policy)
+                if result != .Err(blood_ratelimit.Error.Unavailable) { return 3 }
+                std.sys.Stdio.write_out("Unavailable")?
+                return 0
+            }
             let result = blood_ratelimit.configure_dynamic_extended(mut client, scope, "same", revision, policy)?
             match result {
                 .Applied(version) => {
@@ -33,11 +41,23 @@ pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError 
                 .Conflict => {},
             }
         } else if mode.ends_with("-consume") {
+            if loss {
+                let result = try blood_ratelimit.consume_dynamic_extended(mut client, scope, "same", "same", 1)
+                if result != .Err(blood_ratelimit.Error.Unavailable) { return 3 }
+                std.sys.Stdio.write_out("Unavailable")?
+                return 0
+            }
             for _ in 0..5 {
                 let result = blood_ratelimit.consume_dynamic_extended(mut client, scope, "same", "same", 1)?
                 if result.quota.allowed { allowed += 1 }
             }
         } else if mode.ends_with("-reset") {
+            if loss {
+                let result = try blood_ratelimit.reset_dynamic_extended(mut client, scope, "same", "same", 1)
+                if result != .Err(blood_ratelimit.Error.Unavailable) { return 3 }
+                std.sys.Stdio.write_out("Unavailable")?
+                return 0
+            }
             let .Applied(deleted) = blood_ratelimit.reset_dynamic_extended(mut client, scope, "same", "same", 1)? else { return 2 }
             if deleted { allowed = 1 }
         } else {
