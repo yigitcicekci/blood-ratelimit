@@ -1,0 +1,111 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "administrative reset active and missing fixed rate sliding quotas" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let fixed = FixedPolicy { limit: 3, window_ms: 60_000 }
+        let rate = RatePolicy { tokens: 1, period_ms: 30_000, burst: 3 }
+        let sliding = SlidingPolicy { limit: 3, window_ms: 60_000 }
+        let fixed_key = "blood-rl:v1:${scope.len()}:$scope:3:60000:actor"
+        let rate_key = "blood-rl:v2:rate:${scope.len()}:$scope:1:30000:3:actor"
+        let sliding_key = "blood-rl:v3:sliding:${scope.len()}:$scope:3:60000:actor"
+
+        // All three algorithms share actor/scope but use distinct key families.
+        assert consume_weighted(mut c, scope, "actor", 3, 60_000, 3)?.allowed
+        assert consume_rate(mut c, scope, "actor", rate, 3)?.allowed
+        assert consume_sliding(mut c, scope, "actor", sliding, 3)?.allowed
+        let rate_before = c.get_str(rate_key)?
+        let sliding_before = c.get_str(sliding_key)?
+        assert reset(mut c, scope, "actor", .Fixed(fixed))? == .Deleted
+        assert c.pttl(fixed_key)? == -2
+        assert c.get_str(rate_key)? == rate_before && c.get_str(sliding_key)? == sliding_before
+        assert reset(mut c, scope, "actor", .Fixed(fixed))? == .Missing
+        assert c.pttl(fixed_key)? == -2
+        let fresh_fixed = consume_weighted(mut c, scope, "actor", 3, 60_000, 3)?
+        assert fresh_fixed.allowed && fresh_fixed.remaining == 0
+        assert c.get_str(fixed_key)? == .Some("3")
+
+        assert reset(mut c, scope, "actor", .Rate(rate))? == .Deleted
+        assert reset(mut c, scope, "actor", .Rate(rate))? == .Missing
+        assert c.pttl(rate_key)? == -2 && c.get_str(sliding_key)? == sliding_before
+        let fresh_rate = consume_rate(mut c, scope, "actor", rate, 3)?
+        assert fresh_rate.allowed && fresh_rate.remaining == 0
+
+        let rate_fresh = c.get_str(rate_key)?
+        assert reset(mut c, scope, "actor", .Sliding(sliding))? == .Deleted
+        assert reset(mut c, scope, "actor", .Sliding(sliding))? == .Missing
+        assert c.pttl(sliding_key)? == -2 && c.get_str(rate_key)? == rate_fresh
+        let fresh_sliding = consume_sliding(mut c, scope, "actor", sliding, 3)?
+        assert fresh_sliding.allowed && fresh_sliding.remaining == 0
+        assert c.get_str(fixed_key)? == .Some("3")
+    }
+}
+
+@tag("integration")
+test "administrative reset is exact across tenants actors and policy versions" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let other_scope = std.Uuid.text(std.Uuid.v4()?)
+        let exact = BudgetPolicy.Fixed(FixedPolicy { limit: 3, window_ms: 60_000 })
+        assert consume_weighted(mut c, scope, "a*", 3, 60_000, 1)?.allowed
+        assert consume_weighted(mut c, scope, "actor", 3, 60_000, 1)?.allowed
+        assert consume_weighted(mut c, other_scope, "a*", 3, 60_000, 1)?.allowed
+        assert consume_weighted(mut c, scope, "a*", 4, 60_000, 1)?.allowed
+        let target = "blood-rl:v1:${scope.len()}:$scope:3:60000:a*"
+        let actor = "blood-rl:v1:${scope.len()}:$scope:3:60000:actor"
+        let tenant = "blood-rl:v1:${other_scope.len()}:$other_scope:3:60000:a*"
+        let variant = "blood-rl:v1:${scope.len()}:$scope:4:60000:a*"
+        // A literal star is an opaque identity, never interpreted as a glob.
+        assert reset(mut c, scope, "a*", exact)? == .Deleted
+        assert c.pttl(target)? == -2
+        assert c.get_str(actor)? == .Some("1")
+        assert c.get_str(tenant)? == .Some("1")
+        assert c.get_str(variant)? == .Some("1")
+        // Recovery of corrupt state is also an explicit administrative operation.
+        c.set(target, "broken")?
+        assert reset(mut c, scope, "a*", exact)? == .Deleted
+        assert c.pttl(target)? == -2 && c.get_str(actor)? == .Some("1")
+        assert (try reset(mut c, "", "actor", exact)) == .Err(Error.InvalidIdentity)
+        assert (try reset(mut c, scope, "", exact)) == .Err(Error.InvalidIdentity)
+        assert (try reset(mut c, scope, "actor", .Fixed(FixedPolicy { limit: 0, window_ms: 60_000 }))) == .Err(Error.InvalidPolicy)
+        assert (try reset(mut c, scope, "actor", .Rate(RatePolicy { tokens: 0, period_ms: 1000, burst: 1 }))) == .Err(Error.InvalidPolicy)
+        assert (try reset(mut c, scope, "actor", .Sliding(SlidingPolicy { limit: 1, window_ms: 43_200_001 }))) == .Err(Error.InvalidPolicy)
+        assert c.get_str(actor)? == .Some("1")
+    }
+}
+
+@tag("integration")
+test "administrative reset respects exact Redis ACL and closed connection" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let control = redis.Client.connect_url(url)?
+        defer control.close()
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let user = "reset-user-$scope"
+        let target = "blood-rl:v1:${scope.len()}:$scope:3:60000:actor"
+        let protected_key = "blood-rl:v1:${scope.len()}:$scope:3:60000:other"
+        let policy = BudgetPolicy.Fixed(FixedPolicy { limit: 3, window_ms: 60_000 })
+        assert consume_weighted(mut control, scope, "actor", 3, 60_000, 1)?.allowed
+        assert consume_weighted(mut control, scope, "other", 3, 60_000, 1)?.allowed
+        let _ = control.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "+del", "~$target"])?
+        let _ = c.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
+        assert (try reset(mut c, scope, "other", policy)) == .Err(Error.Unavailable)
+        assert control.get_str(protected_key)? == .Some("1")
+        assert reset(mut c, scope, "actor", policy)? == .Deleted
+        assert reset(mut c, scope, "actor", policy)? == .Missing
+        assert control.pttl(target)? == -2 && control.get_str(protected_key)? == .Some("1")
+        let _ = control.cmd_strs(["ACL", "DELUSER", user])?
+        // ACL DELUSER disconnects its authenticated clients; no fallback/replay.
+        assert (try reset(mut c, scope, "other", policy)) == .Err(Error.Unavailable)
+        assert control.get_str(protected_key)? == .Some("1")
+    }
+}

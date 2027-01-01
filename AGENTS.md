@@ -8,3 +8,4 @@ Read Blood's version-matched official skill before edits. Keep the library nativ
 - Follow modular-backend principles where applicable; avoid NestJS-specific scaffolding, speculative interfaces, unnecessary dependencies and duplicate implementations.
 
 - Before any PR merge, run independent sub-agent reviews of the exact head: algorithm/data integrity, transport/security, and tests/CI. Address actionable issues, re-run applicable tests, and re-review affected changes. Do not represent AI reviews as human maintainer approvals.
+- Maintainer-approved project workflow: implement on a feature branch, run real tests, open a PR, obtain independent exact-head sub-agent reviews (algorithm, security, and CI/package), resolve every actionable finding, and verify green GitHub CI plus unchanged head/base before merging into main. Merge only this repository's reviewed changes; keep release/tag/publication separate.

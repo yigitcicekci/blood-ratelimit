@@ -80,15 +80,48 @@ def main():
             if redis("EXISTS", key) != "0": raise RuntimeError("Read-only inspection created state")
         print(f"Script cache {mode}: cold={cold}, failed={cold_failed}; warm={warm}, failed={warm_failed}; actual stored state verified")
 
-    for mode in ("fixed", "weighted", "rate", "weighted-rate", "combined", "combined-reverse", "sliding", "weighted-sliding", "peek"):
+    # Each independently created client tries the same revision-CAS update.
+    # A successful update must not modify existing charged state or its TTL.
+    scope = uuid.uuid4().hex
+    if fast_probe(scope, "dynamic-config") != 1 or fast_probe(scope, "dynamic") != 5:
+        raise RuntimeError("Dynamic CAS fixture setup failed")
+    policy_key = f"blood-rl:v4:policy:{len(scope)}:{scope}:same"
+    counter_key = f"blood-rl:v4:fixed:{len(scope)}:{scope}:4:same:same"
+    original_count = redis("GET", counter_key)
+    original_ttl = int(redis("PTTL", counter_key))
+    if original_count != "5" or original_ttl <= 0:
+        raise RuntimeError("Dynamic CAS fixture did not seed state")
+    gate = threading.Barrier(20)
+    def update(_):
+        gate.wait(timeout=15)
+        return fast_probe(scope, "dynamic-update")
+    before = script_calls()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+        applied = sum(pool.map(update, range(20)))
+    calls = delta(before, script_calls())
+    ttl = int(redis("PTTL", counter_key))
+    if applied != 1 or redis("GET", policy_key) != "2:11:60000" or redis("GET", counter_key) != original_count or not 0 < ttl <= original_ttl:
+        raise RuntimeError("Dynamic policy CAS changed a counter or allowed conflicting updates")
+    if calls["evalsha"] != 20 or sum(calls.values()) != 20:
+        raise RuntimeError(f"Dynamic CAS did not use one script per request: {calls}")
+    print(f"Dynamic CAS: 20 processes, applied={applied}, conflicts=19, policy revision2, preserved debit={original_count}")
+
+    for mode in ("fixed", "weighted", "rate", "weighted-rate", "combined", "combined-reverse", "sliding", "weighted-sliding", "peek", "dynamic", "dynamic-peek"):
         combined = mode.startswith("combined")
         sliding = "sliding" in mode
-        peek = mode == "peek"
+        dynamic = mode.startswith("dynamic")
+        peek = mode.endswith("peek")
         weight = 3 if "weighted" in mode or combined else 1
         expected = (7 if combined else 10) // weight
         for workers in (20, 100):
             gate = threading.Barrier(workers)
             scope = uuid.uuid4().hex
+            if dynamic:
+                if fast_probe(scope, "dynamic-config") != 1:
+                    raise RuntimeError("Dynamic policy setup failed")
+                policy_key = f"blood-rl:v4:policy:{len(scope)}:{scope}:same"
+                if redis("GET", policy_key) != "1:10:60000" or redis("PTTL", policy_key) != "-1":
+                    raise RuntimeError("Dynamic policy setup is not persistent")
 
             def run(_):
                 gate.wait(timeout=15)
@@ -117,6 +150,11 @@ def main():
                 key = f"blood-rl:v2:rate:{len(scope)}:{scope}:1:60000:10:same"
             elif sliding:
                 key = f"blood-rl:v3:sliding:{len(scope)}:{scope}:10:3600000:same"
+            elif dynamic:
+                key = f"blood-rl:v4:fixed:{len(scope)}:{scope}:4:same:same"
+                if redis("GET", policy_key) != "1:10:60000" or redis("PTTL", policy_key) != "-1":
+                    raise RuntimeError("Data-plane call altered dynamic policy")
+
             else:
                 key = f"blood-rl:v1:{len(scope)}:{scope}:10:60000:same"
             counter = subprocess.check_output(cli + ["GET", key], text=True).strip()

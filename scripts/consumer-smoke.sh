@@ -37,6 +37,11 @@ test "import remote core policy and public decision" {
     assert sliding_budget.weight == 2
     let inspection = blood_ratelimit.Inspection { eligible: true, retry_after_ms: 0, budgets: [blood_ratelimit.BudgetDecision { eligible: true, remaining: 10, reset_ms: 0, retry_after_ms: 0 }].to_vec() }
     assert inspection.eligible && inspection.budgets[0].remaining == 10
+    let dynamic = blood_ratelimit.DynamicPolicy { revision: 1, limit: 10, window_ms: 1000 }
+    let updated: blood_ratelimit.PolicyUpdate = .Applied(dynamic)
+    assert updated is .Applied(_)
+    let reset: blood_ratelimit.ResetOutcome = .Missing
+    assert reset == .Missing
     let metrics = blood_ratelimit.Metrics.new()
     let outcome = blood_ratelimit.MetricOutcome.from_quota(.Ok(result))
     metrics.record(outcome)

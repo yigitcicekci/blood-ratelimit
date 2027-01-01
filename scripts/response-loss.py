@@ -1,4 +1,4 @@
-"""Drop an actual committed script response on owned disposable Redis only."""
+"""Drop actual committed script or reset responses on owned disposable Redis only."""
 import argparse
 import socket
 import socketserver
@@ -54,12 +54,29 @@ def main():
             # Cold/warm script behavior; backend statistics show NOSCRIPT handling.
             # Test committed responses lost on both a cached execution and the
             # one permitted NOSCRIPT fallback. Every fixture is privately owned.
-            for cache, mode in ((c, m) for c in ("warm", "cold") for m in ("disconnect", "timeout")):
-                if cache == "cold":
+            for cache, mode in ((c, m) for c in ("warm", "cold", "reset", "dynamic-reset-warm", "dynamic-reset-cold") for m in ("disconnect", "timeout")):
+                scope = f"response-loss-{cache}-{mode}"
+                key = f"blood-rl:v1:{len(scope)}:{scope}:10:60000:same"
+                dynamic_reset = cache.startswith("dynamic-reset")
+                cold = cache.endswith("cold")
+                if dynamic_reset:
+                    policy_key = f"blood-rl:v4:policy:{len(scope)}:{scope}:same"
+                    key = f"blood-rl:v4:fixed:{len(scope)}:{scope}:4:same:same"
+                    subprocess.check_call([a.binary, url, scope, "dynamic-config"], stdout=subprocess.DEVNULL)
+                    subprocess.check_call([a.binary, url, scope, "dynamic"], stdout=subprocess.DEVNULL)
+                    if subprocess.check_output(cli + ["GET", key], text=True).strip() != "5":
+                        raise RuntimeError("Dynamic reset fixture missing committed quota")
+                    if cold:
+                        subprocess.check_call(cli + ["SCRIPT", "FLUSH", "SYNC"], stdout=subprocess.DEVNULL)
+                elif cache == "cold":
                     subprocess.check_call(cli + ["SCRIPT", "FLUSH", "SYNC"], stdout=subprocess.DEVNULL)
+                elif cache == "reset":
+                    subprocess.check_call([a.binary, url, scope, "fixed"], stdout=subprocess.DEVNULL)
+                    if subprocess.check_output(cli + ["GET", key], text=True).strip() != "5":
+                        raise RuntimeError("Reset fixture missing committed quota")
                 else:
                     subprocess.check_call([a.binary, url, f"warm-cache-{mode}", "fixed"], stdout=subprocess.DEVNULL)
-                drop_command = b"EVAL" if cache == "cold" else b"EVALSHA"
+                drop_command = b"DEL" if cache == "reset" else (b"EVAL" if cold else b"EVALSHA")
                 records=[]; script_sizes={}; dropped=threading.Event(); lock=threading.Lock()
                 class Relay(socketserver.BaseRequestHandler):
                     def handle(self):
@@ -75,10 +92,20 @@ def main():
                                             if command in (b"EVAL", b"EVALSHA"):
                                                 script_sizes[command.decode()] = len(raw)
                                         upstream.sendall(raw)
-                                        reply,_=frame(backend)
+                                        reply, reply_value=frame(backend)
                                         if command == drop_command and not dropped.is_set():
-                                            if not reply.startswith(b'*'):
-                                                raise AssertionError(f'unexpected Redis response {reply[:56]!r}')
+                                            if cache == "reset" or dynamic_reset:
+                                                if dynamic_reset:
+                                                    if reply_value != [b"1", b"1"]:
+                                                        raise AssertionError("Unexpected revision-guarded dynamic reset reply")
+                                                elif args[1].decode() != key or reply != b":1\r\n":
+                                                    raise AssertionError("Unexpected exact DEL response")
+                                                # Real new admissions after committed reset, before reply delivery.
+                                                subprocess.check_call([a.binary, url, scope, "dynamic" if dynamic_reset else "fixed"], stdout=subprocess.DEVNULL, timeout=5)
+                                                if subprocess.check_output(cli + ["GET", key], text=True).strip() != "5":
+                                                    raise AssertionError("New quota not committed after reset")
+                                            elif not reply.startswith(b'*'):
+                                                raise AssertionError("Unexpected script reply type")
                                             dropped.set()
                                             if mode=="timeout":
                                                 # Wait longer than the client's explicitly short read timeout.
@@ -94,16 +121,20 @@ def main():
                 with Proxy(('127.0.0.1',0),Relay) as proxy:
                     threading.Thread(target=proxy.serve_forever,daemon=True).start()
                     pp=proxy.server_address[1]
-                    scope=f"response-loss-{cache}-{mode}"
                     proxy_url=f"redis://127.0.0.1:{pp}/0?connect_timeout_ms=1000&read_timeout_ms=250&write_timeout_ms=1000"
-                    proc=subprocess.run([a.binary,proxy_url,scope,"fixed"],capture_output=True,text=True,timeout=8)
+                    proc=subprocess.run([a.binary,proxy_url,scope,"dynamic-reset" if dynamic_reset else ("reset" if cache == "reset" else "fixed")],capture_output=True,text=True,timeout=8)
                     time.sleep(.9)
                     proxy.shutdown()
-                    key=f"blood-rl:v1:{len(scope)}:{scope}:10:60000:same"
                     count=subprocess.check_output(cli+["GET",key],text=True).strip()
                     if not dropped.is_set() or proc.returncode == 0:
                         raise RuntimeError(f"Expected failed native request after committed write: {mode}, {records}")
-                    if count != "1" or records.count("EVALSHA") != 1 or records.count("EVAL") != (1 if cache == "cold" else 0):
+                    if cache == "reset":
+                        if count != "5" or records.count("DEL") != 1 or records.count("EVALSHA") or records.count("EVAL"):
+                            raise RuntimeError(f"Ambiguous reset replay destroyed new quota: {mode}, {count}, {records}")
+                    elif dynamic_reset:
+                        if count != "5" or records.count("EVALSHA") != 1 or records.count("EVAL") != (1 if cold else 0) or subprocess.check_output(cli + ["GET", policy_key], text=True).strip() != "1:10:60000":
+                            raise RuntimeError(f"Ambiguous dynamic reset replay or changed policy: {mode}, {count}, {records}")
+                    elif count != "1" or records.count("EVALSHA") != 1 or records.count("EVAL") != (1 if cold else 0):
                         raise RuntimeError(f"Ambiguous-write replay or invalid count: {mode}, {count}, {records}")
                     print(f"{cache}/{mode}: client exit={proc.returncode} commands={records} exact counter={count}; request bytes={script_sizes}; no replay",flush=True)
         finally:

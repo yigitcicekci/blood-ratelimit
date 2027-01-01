@@ -1,0 +1,107 @@
+namespace blood_ratelimit
+
+/// Durable control-plane state. Window is fixed after policy creation;
+/// changing the limit does not change the identity of its quota counters.
+@derive(Copy, Eq, Show)
+pub struct DynamicPolicy {
+    pub revision: u64,
+    pub limit: u64,
+    pub window_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PolicyUpdate {
+    Applied(DynamicPolicy),
+    Conflict,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DynamicDecision {
+    pub policy: DynamicPolicy,
+    pub quota: QuotaDecision,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DynamicInspection {
+    pub policy: DynamicPolicy,
+    pub quota: BudgetDecision,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DynamicReset {
+    Applied(bool),
+    Conflict,
+}
+
+/// Trusted operator only. expected_revision=0 is create-only; an update
+/// requires the exact existing revision. Read policy again after conflict or
+/// an ambiguous error; never blindly repeat a mutation.
+pub fn configure_dynamic(mut client: redis.Client, scope: str, policy_id: str, expected_revision: u64, limit: u64, window_ms: u64) -> PolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if expected_revision > 1_000_000_000 || limit == 0 || limit > 1_000_000_000 || window_ms == 0 || window_ms > 86_400_000 {
+        fail .InvalidPolicy
+    }
+    let key = dynamic_policy_key(scope, policy_id)?
+    configure_dynamic_key(mut client, move key, expected_revision, limit, window_ms)?
+}
+
+/// Read the authoritative policy and revision without creating or changing it.
+pub fn get_dynamic_policy(mut client: redis.Client, scope: str, policy_id: str) -> DynamicPolicy needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let key = dynamic_policy_key(scope, policy_id)?
+    get_dynamic_key(mut client, move key)?
+}
+
+/// Atomically read the latest policy and charge its stable per-actor counter.
+/// A weight that exceeds the current limit is InvalidPolicy.
+pub fn consume_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if weight == 0 || weight > 1_000_000_000 { fail .InvalidPolicy }
+    let policy_key = dynamic_policy_key(scope, policy_id)?
+    let counter_key = dynamic_counter_key(scope, policy_id, identity)?
+    let result = dynamic_quota(mut client, move policy_key, move counter_key, weight, true)?
+    DynamicDecision {
+        policy: result.policy,
+        quota: QuotaDecision {
+            allowed: result.quota.eligible,
+            remaining: result.quota.remaining,
+            reset_ms: result.quota.reset_ms,
+            retry_after_ms: result.quota.retry_after_ms,
+        },
+    }
+}
+
+/// Inspect the current policy and counter in a single Redis read-only snapshot.
+/// This is not an admission or reservation.
+pub fn peek_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if weight == 0 || weight > 1_000_000_000 { fail .InvalidPolicy }
+    let policy_key = dynamic_policy_key(scope, policy_id)?
+    let counter_key = dynamic_counter_key(scope, policy_id, identity)?
+    dynamic_quota(mut client, move policy_key, move counter_key, weight, false)?
+}
+
+/// Trusted operator only. Removes only the exact actor counter if the current
+/// policy revision matches. The revision protects policy intent, not against
+/// new requests after reset; do not replay an ambiguous reset.
+pub fn reset_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, expected_revision: u64) -> DynamicReset needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if expected_revision == 0 || expected_revision > 1_000_000_000 { fail .InvalidPolicy }
+    let policy_key = dynamic_policy_key(scope, policy_id)?
+    let counter_key = dynamic_counter_key(scope, policy_id, identity)?
+    reset_dynamic_key(mut client, move policy_key, move counter_key, expected_revision)?
+}
+
+priv fn dynamic_policy_key(scope: str, policy_id: str) -> str fails { Error } {
+    validate_identity(scope, policy_id)?
+    "blood-rl:v4:policy:${scope.len()}:$scope:$policy_id"
+}
+
+priv fn dynamic_counter_key(scope: str, policy_id: str, identity: str) -> str fails { Error } {
+    validate_identity(scope, policy_id)?
+    validate_identity(scope, identity)?
+    "blood-rl:v4:fixed:${scope.len()}:$scope:${policy_id.len()}:$policy_id:$identity"
+}
+
+test "dynamic keys preserve tenant policy and actor boundaries" {
+    assert dynamic_policy_key("a:b", "c")? != dynamic_policy_key("a", "b:c")?
+    assert dynamic_counter_key("tenant", "a:b", "c")? != dynamic_counter_key("tenant", "a", "b:c")?
+    assert dynamic_counter_key("tenant-a", "policy", "actor")? != dynamic_counter_key("tenant-b", "policy", "actor")?
+    assert (try dynamic_policy_key("", "policy")).is_err()
+    assert (try dynamic_counter_key("tenant", "policy", "")).is_err()
+}
