@@ -1,0 +1,49 @@
+namespace load_probe.guarded
+
+@derive(Copy, std.Json)
+priv struct Report {
+    allowed: bool,
+    remaining: u64,
+    reset_ms: u64,
+    blocked_ms: u64,
+    retry_ms: u64,
+}
+
+pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, tls.Disabled } {
+        let args = std.os.args()
+        if args.len() != 4 { return 2 }
+        let c = redis.Client.connect_url(args[0])?
+        defer c.close()
+        let scope = args[1]
+        let mode = args[2]
+        let value = std.num.parse_u64(args[3])?
+        let policy = blood_ratelimit.FixedPolicy { limit: 1000, window_ms: 60_000 }
+        let report = match mode {
+            "consume" => {
+                let result = blood_ratelimit.consume_guarded(mut c, scope, "same", policy, value)?
+                Report { allowed: result.quota.allowed, remaining: result.quota.remaining, reset_ms: result.quota.reset_ms, blocked_ms: result.blocked_ms, retry_ms: result.quota.retry_after_ms }
+            },
+            "peek" => {
+                let result = blood_ratelimit.peek_guarded(mut c, scope, "same", policy, value)?
+                Report { allowed: result.quota.eligible, remaining: result.quota.remaining, reset_ms: result.quota.reset_ms, blocked_ms: result.blocked_ms, retry_ms: result.quota.retry_after_ms }
+            },
+            "penalize" => {
+                let state = blood_ratelimit.penalize_guarded(mut c, scope, "same", policy, value)?
+                Report { allowed: false, remaining: state.remaining, reset_ms: state.window_reset_ms, blocked_ms: state.blocked_ms, retry_ms: 0 }
+            },
+            "block" => {
+                let state = blood_ratelimit.block_guarded(mut c, scope, "same", policy, value)?
+                Report { allowed: false, remaining: state.remaining, reset_ms: state.window_reset_ms, blocked_ms: state.blocked_ms, retry_ms: 0 }
+            },
+            "must-unavailable" => {
+                let result = try blood_ratelimit.penalize_guarded(mut c, scope, "same", policy, value)
+                if result != .Err(blood_ratelimit.Error.Unavailable) { return 2 }
+                Report { allowed: false, remaining: 0, reset_ms: 0, blocked_ms: 0, retry_ms: 0 }
+            },
+            _ => return 2,
+        }
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        0
+    }
+}

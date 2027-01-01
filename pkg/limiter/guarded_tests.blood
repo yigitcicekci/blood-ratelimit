@@ -1,0 +1,173 @@
+namespace blood_ratelimit
+
+@tag("integration")
+test "guarded native penalty saturates and preserves window while read-only and denial are nonmutating" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = FixedPolicy { limit: 10, window_ms: 60_000 }
+        let key = guarded_key(scope, "actor", policy)?
+        let initial = peek_guarded(mut c, scope, "actor", policy, 2)?
+        assert initial.quota.eligible && initial.quota.remaining == 10 && initial.blocked_ms == 0 && c.pttl(key)? == -2
+        let debit = consume_guarded(mut c, scope, "actor", policy, 2)?
+        assert debit.quota.allowed && debit.quota.remaining == 8
+        let ttl = c.pttl(key)?
+        let charged = penalize_guarded(mut c, scope, "actor", policy, 3)?
+        assert charged.remaining == 5 && charged.window_reset_ms > 0 && charged.blocked_ms == 0 && c.pttl(key)? <= ttl
+        let exhausted = penalize_guarded(mut c, scope, "actor", policy, 100)?
+        assert exhausted.remaining == 0 && c.pttl(key)? <= ttl
+        let raw = c.get_str(key)?
+        let denied = consume_guarded(mut c, scope, "actor", policy, 1)?
+        assert !denied.quota.allowed && denied.quota.remaining == 0 && denied.quota.retry_after_ms == denied.quota.reset_ms
+        assert !peek_guarded(mut c, scope, "actor", policy, 1)?.quota.eligible
+        assert penalize_guarded(mut c, scope, "actor", policy, 1)?.remaining == 0
+        assert c.get_str(key)? == raw && c.pttl(key)? <= ttl
+        assert (try consume_guarded(mut c, scope, "actor", policy, 11)) == .Err(Error.InvalidPolicy)
+        assert (try peek_guarded(mut c, scope, "actor", policy, 0)) == .Err(Error.InvalidPolicy)
+        assert (try penalize_guarded(mut c, scope, "actor", policy, 1_000_000_001)) == .Err(Error.InvalidPolicy)
+        assert (try block_guarded(mut c, scope, "actor", policy, 0)) == .Err(Error.InvalidPolicy)
+        assert (try block_guarded(mut c, scope, "actor", policy, 86_400_001)) == .Err(Error.InvalidPolicy)
+        assert c.get_str(key)? == raw
+        let digest = c.cmd_strs(["SCRIPT", "LOAD", GUARDED])?
+        let .Bulk(value) = digest else {
+            assert false
+            return
+        }
+        assert value == std.bytes.of_str(GUARDED_SHA)
+    }
+}
+
+@tag("integration")
+test "guarded block can outlive original window, and never shortens or extends on denial" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = FixedPolicy { limit: 3, window_ms: 200 }
+        let key = guarded_key(scope, "actor", policy)?
+        assert consume_guarded(mut c, scope, "actor", policy, 3)?.quota.allowed
+        let block = block_guarded(mut c, scope, "actor", policy, 1500)?
+        assert block.blocked_ms == 1500 && block.remaining == 0 && c.pttl(key)? <= 1500
+        let raw = c.get_str(key)?
+        let ttl = c.pttl(key)?
+        let shorter = block_guarded(mut c, scope, "actor", policy, 10)?
+        assert shorter.blocked_ms > 10 && c.get_str(key)? == raw && c.pttl(key)? <= ttl
+        let denied = consume_guarded(mut c, scope, "actor", policy, 1)?
+        assert !denied.quota.allowed && denied.quota.retry_after_ms == denied.blocked_ms
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        let view = peek_guarded(mut c, scope, "actor", policy, 1)?
+        while view.quota.remaining != 3 && std.sys.Clock.now() < deadline {
+            view = peek_guarded(mut c, scope, "actor", policy, 1)?
+        }
+        assert view.quota.remaining == 3 && !view.quota.eligible && view.blocked_ms > 0
+        assert c.get_str(key)? == raw
+        let extended = block_guarded(mut c, scope, "actor", policy, 2500)?
+        assert extended.remaining == 3 && extended.blocked_ms == 2500
+        let penalized = penalize_guarded(mut c, scope, "actor", policy, 2)?
+        assert penalized.remaining == 1 && penalized.window_reset_ms == 200 && penalized.blocked_ms > 0
+        let raw2 = c.get_str(key)?
+        let until = std.sys.Clock.now() + 6_000_000_000
+        while c.pttl(key)? >= 0 && std.sys.Clock.now() < until {}
+        assert c.pttl(key)? == -2 && raw2.is_some()
+        let fresh = consume_guarded(mut c, scope, "actor", policy, 1)?
+        assert fresh.quota.allowed && fresh.quota.remaining == 2 && fresh.blocked_ms == 0
+    }
+}
+
+@tag("integration")
+test "guarded block expiry before quota window preserves original count and exact reset isolates keys" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = FixedPolicy { limit: 5, window_ms: 60_000 }
+        let key = guarded_key(scope, "actor", policy)?
+        let other = guarded_key(scope, "other", policy)?
+        assert consume(mut c, scope, "actor", 5, 60_000)?.allowed
+        assert consume_guarded(mut c, scope, "actor", policy, 2)?.quota.allowed
+        assert consume_guarded(mut c, scope, "other", policy, 1)?.quota.allowed
+        let ttl = c.pttl(key)?
+        let block = block_guarded(mut c, scope, "actor", policy, 150)?
+        assert block.remaining == 3 && block.blocked_ms == 150 && c.pttl(key)? <= ttl
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        let view = peek_guarded(mut c, scope, "actor", policy, 1)?
+        while view.blocked_ms > 0 && std.sys.Clock.now() < deadline {
+            view = peek_guarded(mut c, scope, "actor", policy, 1)?
+        }
+        assert view.quota.eligible && view.quota.remaining == 3 && view.blocked_ms == 0
+        assert consume_guarded(mut c, scope, "actor", policy, 3)?.quota.allowed
+        assert c.pttl(key)? <= ttl
+        let other_raw = c.get_str(other)?
+        assert reset_guarded(mut c, scope, "actor", policy)? == .Deleted
+        assert reset_guarded(mut c, scope, "actor", policy)? == .Missing
+        assert c.pttl(key)? == -2 && c.get_str(other)? == other_raw
+        assert peek(mut c, Budget { scope: scope.clone(), identity: "actor", policy: .Fixed(policy), weight: 1 })?.remaining == 4
+    }
+}
+
+@tag("integration")
+test "guarded malformed state, future timestamps, wrong expiry and wrong type fail closed" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = FixedPolicy { limit: 10, window_ms: 60_000 }
+        let key = guarded_key(scope, "actor", policy)?
+        assert consume_guarded(mut c, scope, "actor", policy, 1)?.quota.allowed
+        let saved = c.get_str(key)? ?? ""
+        let fields = saved.split(":")
+        assert fields.len() == 4
+        let last = std.num.parse_u64(fields[0])?
+        let future = last + 60_000
+        let future_end = future + 60_000
+        let end = last + 60_000
+        for raw in ["corrupt", "0:0:0:0", "1:1:0:0", "0:1:0:0", "$future:1:$future_end:0", "$last:01:$end:0", "$last:11:$end:0", "$last:0:$end:0", "$last:1:0:0", "$last:1:$last:0"] {
+            let _ = c.cmd_strs(["SET", key.clone(), raw.clone(), "PX", "60000"])?
+            assert (try consume_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+            assert (try peek_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+            assert (try penalize_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+            assert (try block_guarded(mut c, scope, "actor", policy, 100)) == .Err(Error.InvalidState)
+            assert c.get_str(key)? == .Some(raw.clone())
+        }
+        c.set(key, saved)?
+        assert (try peek_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        let _ = c.cmd_strs(["SET", key.clone(), saved, "PX", "200"])?
+        assert (try peek_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.InvalidState)
+        assert reset_guarded(mut c, scope, "actor", policy)? == .Deleted
+        let _ = c.cmd_strs(["LPUSH", key, "invalid-type"])?
+        assert (try consume_guarded(mut c, scope, "actor", policy, 1)) == .Err(Error.Unavailable)
+        assert reset_guarded(mut c, scope, "actor", policy)? == .Deleted
+    }
+}
+
+@tag("integration")
+test "guarded observer can only peek and cannot mutate with read-only Redis ACL" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let owner = redis.Client.connect_url(url)?
+        defer owner.close()
+        let observer = redis.Client.connect_url(url)?
+        defer observer.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = FixedPolicy { limit: 5, window_ms: 60_000 }
+        let key = guarded_key(scope, "actor", policy)?
+        let user = "guarded-observer-$scope"
+        let _ = owner.cmd_strs(["ACL", "SETUSER", user.clone(), "reset", "on", ">fixture-password", "(+eval_ro +evalsha_ro +get +pexpiretime +time %R~$key)"])?
+        let _ = observer.cmd_strs(["AUTH", user.clone(), "fixture-password"])?
+        assert peek_guarded(mut observer, scope, "actor", policy, 1)?.quota.eligible
+        assert owner.pttl(key)? == -2
+        assert (try consume_guarded(mut observer, scope, "actor", policy, 1)) == .Err(Error.Unavailable)
+        assert (try penalize_guarded(mut observer, scope, "actor", policy, 1)) == .Err(Error.Unavailable)
+        assert (try block_guarded(mut observer, scope, "actor", policy, 1000)) == .Err(Error.Unavailable)
+        assert (try reset_guarded(mut observer, scope, "actor", policy)) == .Err(Error.Unavailable)
+        assert owner.pttl(key)? == -2
+        assert consume_guarded(mut owner, scope, "actor", policy, 1)?.quota.allowed
+        assert peek_guarded(mut observer, scope, "actor", policy, 1)?.quota.remaining == 4
+        let _ = owner.cmd_strs(["ACL", "DELUSER", user])?
+    }
+}

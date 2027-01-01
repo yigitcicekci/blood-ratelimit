@@ -1,0 +1,151 @@
+namespace blood_ratelimit
+
+@derive(Copy, Eq)
+priv enum GuardedOperation {
+    Consume,
+    Peek,
+    Penalize,
+    Block,
+}
+
+@derive(Copy, Eq, Show)
+priv struct GuardedResult {
+    eligible: bool,
+    state: GuardedState,
+    retry_ms: u64,
+}
+
+// A single key stores the last mutation timestamp, fixed-window count and
+// deadline, and independent block deadline. Validate before any write.
+priv const GUARDED: str = """
+local op, limit, window, arg = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local day = 86400000
+-- Preserve exact integer arithmetic for deadlines.
+if now <= 0 or now > 9007199254740991 - day then return {-1} end
+local value = redis.call('GET', KEYS[1])
+local count, window_end, blocked_end = 0, 0, 0
+if value then
+  if #value > 64 then return {-1} end
+  local ls, cs, ws, bs = string.match(value, '^(%d+):(%d+):(%d+):(%d+)$')
+  if not ls then return {-1} end
+  local last = tonumber(ls)
+  count, window_end, blocked_end = tonumber(cs), tonumber(ws), tonumber(bs)
+  if last <= 0 or last > now or count < 0 or count > limit or
+     window_end < 0 or window_end > last + window or blocked_end < 0 or blocked_end > last + day or
+     string.format('%.0f', last) ~= ls or string.format('%.0f', count) ~= cs or
+     string.format('%.0f', window_end) ~= ws or string.format('%.0f', blocked_end) ~= bs or
+     (count == 0) ~= (window_end == 0) or
+     (window_end ~= 0 and window_end <= last) or (blocked_end ~= 0 and blocked_end <= last) then
+    return {-1}
+  end
+  local expiry = math.max(window_end, blocked_end)
+  local expiry_at = redis.call('PEXPIRETIME', KEYS[1])
+  if expiry <= now or expiry_at ~= expiry then return {-1} end
+  -- Logical expiry does not perform writes: denials and peeks preserve bytes.
+  if window_end <= now then count, window_end = 0, 0 end
+  if blocked_end <= now then blocked_end = 0 end
+end
+local eligible, retry, write = 0, 0, false
+if op == 'consume' or op == 'peek' then
+  if blocked_end > now then retry = blocked_end - now end
+  if arg > limit - count then retry = math.max(retry, window_end - now) end
+  if retry == 0 then
+    eligible = 1
+    if op == 'consume' then
+      if window_end == 0 then window_end = now + window end
+      count = count + arg
+      write = true
+    end
+  end
+elseif op == 'penalize' then
+  local next_count = math.min(limit, count + arg)
+  if next_count > count then
+    if window_end == 0 then window_end = now + window end
+    count = next_count
+    write = true
+  end
+elseif op == 'block' then
+  local proposed = now + arg
+  if proposed > blocked_end then
+    blocked_end = proposed
+    write = true
+  end
+else
+  return {-1}
+end
+if write then
+  local encoded = string.format('%.0f:%.0f:%.0f:%.0f', now, count, window_end, blocked_end)
+  redis.call('SET', KEYS[1], encoded, 'PXAT', math.max(window_end, blocked_end))
+end
+return {eligible, limit - count, math.max(0, window_end - now), math.max(0, blocked_end - now), retry}
+"""
+
+priv const GUARDED_SHA: str = "8d10b73af2fb1906c0a6ff8a6d57586b1f625eda"
+
+priv fn guarded_transition(mut client: redis.Client, move key: str, policy: FixedPolicy, argument: u64, operation: GuardedOperation) -> GuardedResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let name = match operation {
+        .Consume => "consume",
+        .Peek => "peek",
+        .Penalize => "penalize",
+        .Block => "block",
+    }
+    let reply = run_script(mut client, GUARDED, GUARDED_SHA, [key], [name, "${policy.limit}", "${policy.window_ms}", "$argument"], operation == .Peek)?
+    decode_guarded_reply(reply, policy, argument, operation)?
+}
+
+priv fn decode_guarded_reply(reply: redis.Value, policy: FixedPolicy, arg: u64, operation: GuardedOperation) -> GuardedResult fails { Error } {
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() != 5 { fail .InvalidState }
+    let .Int(eligible) = values[0] else { fail .InvalidState }
+    let .Int(remaining) = values[1] else { fail .InvalidState }
+    let .Int(window) = values[2] else { fail .InvalidState }
+    let .Int(blocked) = values[3] else { fail .InvalidState }
+    let .Int(retry) = values[4] else { fail .InvalidState }
+    if (eligible != 0 && eligible != 1) || remaining < 0 || window < 0 || blocked < 0 || retry < 0 { fail .InvalidState }
+    let state = GuardedState { remaining: remaining.to_u64(), window_reset_ms: window.to_u64(), blocked_ms: blocked.to_u64() }
+    let delay = retry.to_u64()
+    if state.remaining > policy.limit || state.window_reset_ms > policy.window_ms || state.blocked_ms > 86_400_000 ||
+       (state.remaining == policy.limit) != (state.window_reset_ms == 0) { fail .InvalidState }
+    if operation == .Consume || operation == .Peek {
+        if eligible == 1 {
+            if delay != 0 || state.blocked_ms != 0 { fail .InvalidState }
+            if operation == .Consume {
+                if state.remaining > policy.limit - arg { fail .InvalidState }
+            } else if state.remaining < arg { fail .InvalidState }
+        } else {
+            let expected = std.num.max(state.blocked_ms, if state.remaining < arg { state.window_reset_ms } else { 0u64 })
+            if expected == 0 || delay != expected { fail .InvalidState }
+        }
+    } else {
+        if eligible != 0 || delay != 0 { fail .InvalidState }
+        if operation == .Block {
+            if state.blocked_ms < arg { fail .InvalidState }
+        } else if state.remaining > policy.limit - std.num.min(policy.limit, arg) { fail .InvalidState }
+    }
+    GuardedResult { eligible: eligible == 1, state, retry_ms: delay }
+}
+
+priv fn reset_guarded_key(mut client: redis.Client, move key: str) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let removed = client.del(key) catch { _ => fail .Unavailable }
+    decode_reset_count(removed)?
+}
+
+test "guarded script digest matches exact source bytes" {
+    assert std.text.to_hex(std.crypto.sha1(std.bytes.of_str(GUARDED)).to_vec()) == GUARDED_SHA
+}
+
+test "guarded repository validates reply eligibility, deadlines and admin effect" {
+    let policy = FixedPolicy { limit: 10, window_ms: 1000 }
+    assert decode_guarded_reply(.Array([.Int(1), .Int(10), .Int(0), .Int(0), .Int(0)]), policy, 2, .Peek)?.eligible
+    assert decode_guarded_reply(.Array([.Int(1), .Int(8), .Int(1000), .Int(0), .Int(0)]), policy, 2, .Consume)?.eligible
+    let blocked = decode_guarded_reply(.Array([.Int(0), .Int(10), .Int(0), .Int(500), .Int(500)]), policy, 1, .Consume)?
+    assert !blocked.eligible && blocked.state.blocked_ms == 500 && blocked.retry_ms == 500
+    assert (try decode_guarded_reply(.Array([.Int(1), .Int(10), .Int(0), .Int(500), .Int(0)]), policy, 1, .Peek)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(1), .Int(10), .Int(0), .Int(0), .Int(0)]), policy, 1, .Consume)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(0), .Int(0), .Int(1000), .Int(500), .Int(500)]), policy, 1, .Consume)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(0), .Int(2), .Int(0), .Int(500), .Int(0)]), policy, 100, .Block)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(0), .Int(10), .Int(0), .Int(500), .Int(0)]), policy, 900, .Block)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(0), .Int(1), .Int(1000), .Int(0), .Int(0)]), policy, 20, .Penalize)) == .Err(Error.InvalidState)
+}
