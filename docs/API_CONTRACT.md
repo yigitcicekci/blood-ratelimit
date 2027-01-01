@@ -1,0 +1,142 @@
+# Public API and stored-state contract
+
+This is the v0.8 compatibility baseline, not a declaration that Blood or this
+library is production-ready. The compiler and its standard packages are pinned
+to Blood 0.0.30; upstream pre-alpha compatibility and unaudited transport caveats
+still apply. See [operations](OPERATIONS.md) before deploying.
+
+## Public surface
+
+These exported functions, structs, enum variants, fields and their semantics are
+the compatibility baseline. Do not use private helpers or depend on the exact
+Lua text, script SHA, RESP wire shape, internal allocations or error messages.
+The target for 1.0 is a deliberately stable public API; v0.x changes remain
+possible and must be documented with an upgrade plan.
+
+| Function(s) | Input / result |
+|---|---|
+| `consume` | Fixed legacy policy and unit weight; `Decision` |
+| `consume_weighted` | Fixed policy and explicit weight; `QuotaDecision` |
+| `consume_rate` | `RatePolicy { tokens, period_ms, burst }` and weight; `QuotaDecision` |
+| `consume_sliding` | `SlidingPolicy { limit, window_ms }` and weight; `QuotaDecision` |
+| `consume_all` | 1–16 distinct `Budget { scope, identity, policy, weight }` values; `CombinedDecision` |
+| `peek`, `peek_all` | Same budget input; `BudgetDecision` or `Inspection`, without charging |
+| `configure_dynamic`, `get_dynamic_policy` | Authorized CAS create/update or read of persistent fixed `DynamicPolicy { revision, limit, window_ms }`; `PolicyUpdate.Applied` / `.Conflict` or policy |
+| `consume_dynamic`, `peek_dynamic` | Trusted scope, policy ID, identity and weight; policy actually used plus quota decision or inspection |
+| `reset`, `reset_dynamic` | Authorized exact-key deletion; `ResetOutcome.Deleted/Missing` or `DynamicReset.Applied(bool)/Conflict` |
+| `cluster_slot`, `cluster_slot_all`, `cluster_slot_dynamic` | Validate and calculate exact existing key slot(s); return `u16` slot |
+| `consume_all_cluster`, `peek_all_cluster` | Validate same-slot budgets then perform normal combined operation with caller-routed client |
+| `discover_sentinel_primary`, `observe_primary` | Read-only trusted endpoint discovery or role observation; no auto-connect, replay or fencing |
+| `connect_verified` | Caller-supplied config and CA trust roots; authenticated, hostname-verifying TLS constructor |
+| `MetricOutcome`, `Metrics` | Optional identity-free, caller-owned counters |
+| HTTP adapter `rejection`, `rejection_combined`, `with_quota` | Optional, no Redis operations; HTTP contract below |
+
+For exact signatures and required capabilities see the
+[source](../pkg/limiter/lib.blood) and [installation](INSTALL.md). See authorized
+[reset](RESET.md), [dynamic](DYNAMIC.md), [topology](TOPOLOGY.md) and
+[metrics](METRICS.md) usage. The core accepts a caller-owned upstream
+`redis.Client`; the application controls client lifecycle and thread/task safety.
+
+**Semantics** (unchanged from v0.7):
+
+- All quota numbers count whole units/points; all time fields are relative
+  milliseconds, never Unix timestamps. `Decision` retains the legacy three
+  fields `allowed`, `remaining`, `reset_ms`. `QuotaDecision` adds
+  `retry_after_ms`. `BudgetDecision` uses `eligible` rather than `allowed`.
+- Remaining describes actual observed state, after an admitted mutation or before
+  a rejected/nonmutating request. Reset for fixed is remaining window time;
+  continuous is time to full refill; sliding is horizon until both buckets expire.
+  Retry is the delay for the requested weight (zero when eligible), not a
+  reservation or a guarantee under concurrent calls. A fixed-window denial
+  immediately before expiration can report retry 0.
+- Combined result order equals input order; `eligible` is local eligibility,
+  not a debit when the overall result is denied. All budgets must admit before a
+  normal write; no normal denial consumes any budget. Unexpected Redis write
+  error is not transaction rollback. A read-only peek verifies available quota
+  but never authorizes an action or extends/creates quota state. The read-only
+  command may populate the datastore's script cache.
+- Dynamic fixed policy reads the authoritative active revision within the same
+  transition; the fixed window is immutable. If a weight formerly valid now
+  exceeds a lowered active limit, both consume and peek return
+  `Error.InvalidPolicy`, because it cannot fit even an empty current policy
+  window. They do not debit or create a key. This is not a normal temporary
+  denial; no finite retry delay promises admission. A valid weight that fits the
+  policy but not the current remaining budget is instead a normal denial.
+  Preserve this distinction during mixed-version deployment.
+- `Error.InvalidIdentity` is a locally invalid caller identifier;
+  `InvalidPolicy` is an invalid policy/input (including the impossible dynamic
+  weight above); `InvalidState` indicates an invalid decoded stored state or
+  reply, including absent dynamic configuration. Some malformed datastore
+  values (e.g. a Redis key of the wrong type) raise a server error instead.
+  `Unavailable` covers transport and terminal server errors, permission/OOM,
+  and ambiguous writes. State and server/transport errors fail closed. Never
+  infer from a failure that an earlier write did not happen.
+- The HTTP adapter returns no rejection only for an admitted result, otherwise
+  429 for an ordinary denial (Retry-After seconds rounded up, at least 1) or
+  generic 503 for any typed error. It returns no raw error detail and adds
+  `Cache-Control: no-store`. Combined responses omit misleading aggregate
+  remaining/reset headers. Single-quota responses use existing
+  `X-RateLimit-Remaining` and `X-RateLimit-Reset-After` (relative seconds).
+  Applications must not treat a read-only snapshot as an HTTP authorization.
+
+## Redis storage schema
+
+Key formats use UTF-8 byte lengths for the length-framed fields. Tokens below
+are literal field positions, without angle brackets on the stored keys.
+Canonical stored numbers are decimal ASCII, no sign or unnecessary leading
+zero; all numeric policy inputs are validated and bounded.
+
+| Namespace | Key | Value | Retention |
+|---|---|---|---|
+| v1 static fixed | `blood-rl:v1:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | charged count | first admission starts fixed TTL; no extension |
+| v2 static rate | `blood-rl:v2:rate:<scope_len>:<scope>:<tokens>:<period_ms>:<burst>:<identity>` | `debt:last_ms`; debt in integer token-period units, last_ms Redis time | TTL = ceil(debt / tokens) at writing; full refill horizon <= 1 day |
+| v3 static sliding | `blood-rl:v3:sliding:<scope_len>:<scope>:<limit>:<window_ms>:<identity>` | `last_ms:previous:current`; last_ms Redis time | Until current and previous epoch buckets no longer contribute; <= 2 windows |
+| v4 dynamic policy | `blood-rl:v4:policy:<scope_len>:<scope>:<policy_id>` | `revision:limit:window_ms` | persistent, no TTL |
+| v4 dynamic counter | `blood-rl:v4:fixed:<scope_len>:<scope>:<policy_id_len>:<policy_id>:<identity>` | charged count (can exceed a now-lowered limit) | fixed TTL from first charge, no extension |
+
+TTL is managed by Redis. Do not edit it manually. Detectable inconsistent
+continuous/sliding TTLs, invalid persisted values and missing expected expiry
+fail closed; a shortened live fixed window cannot be distinguished from natural
+time progression. After expiry or data loss, missing static state and missing
+dynamic *counter* state are indistinguishable from a legitimately fresh budget.
+Dynamic *policy* loss is separately detectable and fails closed. Do not
+claim that noeviction or revision alone proves durable state.
+
+Scope is 1–64 UTF-8 bytes; identity and policy ID are 1–128 bytes. Values are
+stored verbatim. Derive scope from trusted environment/application/tenant and
+policy purpose, not directly from user input. Choose a canonical bounded format
+with unambiguous components, e.g. a trusted environment and tenant token in
+`prod:app:tenant-token:login`; a Cluster tag such as
+`{prod:app:tenant-token}:login` explicitly colocates the tenant budgets. Keep
+brace characters outside caller-controlled data. The application must ensure
+the complete chosen scope and opaque identities remain collision-free across
+tenants and app deployments; scope is not a library authorization boundary.
+HMAC guessable identifiers with an application-controlled key and use encoded
+opaque tokens (no raw credentials, addresses, email or PII in Redis keys);
+changing identity/key derivation changes quota identity. A static policy change
+selects a new static key intentionally; if live count continuity is needed, use
+the supported revision-checked dynamic fixed API or design a migration rather
+than silently swapping static policy configuration.
+
+## Rolling upgrade and rollback
+
+v0.8 deliberately preserves the v0.7 data schema, policy semantics, API
+behavior and upstream pins. The CI fixture builds the immutable reviewed v0.7
+source (`3a4bc5cd9e8590c81e3ee1308a11d5a21fe83525`) and the candidate
+separately. On each owned Redis/Valkey instance it seeds real old state,
+adopts it with the candidate, rolls back to the old client, checks exact stored
+values, live TTLs, policy revision, denial nonmutation, exact resets and mixed
+old/new contention. There is no simulated or manually fabricated old state.
+
+Before a fleet upgrade, run that fixture and application-specific integration
+tests on your chosen versions. Keep scope/identity derivation, policy and
+datastore consistent across versions. Observe counts, failures, evictions,
+latencies and persisted policy revision. Do not change key formats or reset
+existing state during rolling deploy. If state schema or semantics must change
+later, document an explicit migration, mixed-version compatibility and rollback
+strategy before enabling the new format.
+
+Rollback here means a client software rollback while the same valid Redis state
+survives. It does **not** mean restoring an old Redis snapshot. Backup restore,
+unreplicated failover loss or expired/evicted keys require a separate recovery
+decision. See the [operations guide](OPERATIONS.md).

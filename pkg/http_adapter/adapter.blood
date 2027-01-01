@@ -55,6 +55,17 @@ test "HTTP rejected and unavailable are distinct and sanitized" {
     }
     assert unavailable.status == 503
     assert unavailable.header("Retry-After").is_none()
+    // In particular, a once-valid dynamic weight above the current configured
+    // limit is InvalidPolicy, not a finite temporary 429 quota denial.
+    for error in [blood_ratelimit.Error.InvalidPolicy, .InvalidIdentity, .Unavailable, .InvalidState] {
+        let .Some(failure) = rejection(.Err(error)) else {
+            assert false
+            return
+        }
+        assert failure.status == 503
+        assert failure.header("Retry-After").is_none()
+        assert failure.header("Cache-Control") == .Some("no-store")
+    }
     let allowed = blood_ratelimit.QuotaDecision { allowed: true, remaining: 0, reset_ms: 1000, retry_after_ms: 0 }
     assert rejection(.Ok(allowed)).is_none()
 }

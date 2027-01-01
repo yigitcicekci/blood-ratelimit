@@ -1,6 +1,6 @@
 Package {
     name: "load_probe"
-    version: "0.7.0"
+    version: "0.8.0"
     entry: "load_probe.main"
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     deps: [

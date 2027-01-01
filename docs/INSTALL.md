@@ -77,4 +77,4 @@ blood test --engine native --frozen
 
 Inspect `package.lock` to confirm both Git packages (if used) resolve to the **same reviewed commit**, and version-match the official Blood dependencies. Commit the lockfile. Never use a floating branch in an application that requires repeatability. The library is MIT licensed; the two package directories include the full license because subdirectory Git dependencies are independently extracted.
 
-These instructions target the tested Linux-native environment. Blood and this library remain experimental; refer to [verified limitations](../README.md#policy-and-storage-semantics) before adopting the package.
+These instructions target the tested Linux-native environment. Blood and this library remain experimental; refer to [release and support policy](RELEASE.md) and [verified limitations](../README.md#policy-and-storage-semantics) before adopting the package. If using a published tag, verify it resolves to the expected full commit SHA in the lockfile; an existing reviewed commit remains the reproducible alternative.

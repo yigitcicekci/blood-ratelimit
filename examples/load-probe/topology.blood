@@ -1,6 +1,6 @@
 namespace load_probe.topology
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct Report { slot: u64, ok: bool, port: u64 }
 
 priv fn budgets(scope: str) -> Vec<blood_ratelimit.Budget> {

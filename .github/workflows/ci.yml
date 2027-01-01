@@ -69,6 +69,7 @@ jobs:
       - name: Resolve locked dependencies and check source
         shell: bash
         run: |
+          bash scripts/check-release.sh
           cmp LICENSE pkg/limiter/LICENSE
           cmp LICENSE pkg/http_adapter/LICENSE
           blood pkg fetch
@@ -92,6 +93,24 @@ jobs:
           bash scripts/verify-integration.sh
           python3 scripts/topology-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/topology-probe"
           python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe" --seconds 120
+      - name: Verify v0.7 quota state across rolling upgrade and rollback
+        shell: bash
+        env:
+          BASELINE_REV: 3a4bc5cd9e8590c81e3ee1308a11d5a21fe83525
+        run: |
+          baseline="$RUNNER_TEMP/blood-v07-baseline"
+          mkdir -p "$baseline"
+          git -C "$baseline" init --quiet
+          git -C "$baseline" fetch --no-tags --depth 1 https://github.com/yigitcicekci/blood-ratelimit.git "$BASELINE_REV"
+          git -C "$baseline" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$baseline" rev-parse HEAD)" = "$BASELINE_REV"
+          (
+            cd "$baseline"
+            blood pkg fetch
+            blood build load_probe.main --release -o "$RUNNER_TEMP/blood-v07-load-probe" --frozen
+            git diff --exit-code -- package.lock
+          )
+          python3 scripts/upgrade-compat.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --old-binary "$RUNNER_TEMP/blood-v07-load-probe" --candidate-binary "$PWD/build/load-probe"
       - name: Verify standalone consumers from exact Git commit
         if: matrix.backend == 'redis'
         shell: bash
