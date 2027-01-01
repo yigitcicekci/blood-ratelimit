@@ -7,6 +7,16 @@ Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis
 - `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt) and verified TLS connection construction.
 - `blood_ratelimit_http` (`pkg/http_adapter`): optional HTTP response adapter backed by Blood's official HTTP package. The core does not depend on HTTP or a native TLS provider.
 
+## Install from Git
+
+In a standalone Blood project, pin a reviewed commit (or release tag after it exists) rather than an unbounded branch. For example, the core package can be previewed without modifying the consumer:
+
+```sh
+blood pkg add https://github.com/yigitcicekci/blood-ratelimit.git --name=blood_ratelimit --path=pkg/limiter --rev=<full-commit-sha> --dry-run
+```
+
+Grant only the explicitly listed Redis/TLS capabilities on your consumer's manifest; then add the package, lock dependencies and run `blood check --frozen`. The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
+
 ## API
 
 ```blood
@@ -31,12 +41,12 @@ The weighted and continuous APIs return `QuotaDecision { allowed, remaining, res
 - The rate budget uses a GCRA-equivalent virtual debt: each token costs `period_ms` integer units; Redis server time decays debt by `tokens` units per millisecond. This is mathematically equivalent to a continuously replenished token bucket at millisecond resolution. One engine, no duplicate token-bucket/GCRA code or floating-point state. It uses a separate versioned key.
 - Weights are positive and cannot exceed the fixed limit or configured burst. Fixed limit <=1e9, period/window <=86,400,000 ms. Continuous rate and burst <=1e6; the full refill horizon is at most one day. All intermediate integer values are within the exact integer range of Redis's Lua numbers.
 - Scope (1–64 bytes) and opaque identity (1–128 bytes) are caller-provided bounded identifiers. Different policies are isolated. A policy configuration change intentionally creates a new budget. Deploy a change deliberately; never trust an arbitrary client-provided scope or weight.
-- Existing malformed counters, missing expiry, future stored timestamps (clock rollback), and unexpected protocol replies fail closed. I/O error or ambiguous write returns `Unavailable`; do not automatically replay a mutation.
+- Existing malformed counters, missing expiry, inconsistent smooth-budget TTL, future stored timestamps (clock rollback), and unexpected protocol replies fail closed while the state still exists. The fixed-window v1 counter alone cannot detect a manually shortened live TTL; expiry or missing state still cannot be distinguished from a legitimate fresh window. I/O error or ambiguous write returns `Unavailable`; do not automatically replay a mutation.
 - Redis is the authority. There is no SQL or local-memory fallback. Eviction/loss of committed state may restart a budget; fixed-window boundaries and upstream server clock jumps have documented limitations. Use dedicated noeviction capacity and explicit recovery policy for strict limits. Sentinel, Cluster, failover/partition correctness, eviction safety and exact global guarantees are **not** claimed.
 
 ### TLS and bounded timeouts
 
-`connect_verified(config, move roots)` refuses plaintext mode, empty CA trust stores, and zero or >60-second connect/read/write timeouts. Use the upstream AWS-LC backend explicitly at the application's root. See [TLS probe](examples/tls-probe) and the upstream TLS documentation; Blood's wrapper is pre-alpha and not independently audited. The library does not ship custom cryptography, modify system trust stores or permit insecure fallbacks.
+`connect_verified(config, move roots)` refuses plaintext mode, empty CA trust stores, and zero or >60-second connect/read/write timeouts. These are individual I/O deadline settings, not an end-to-end wall-clock bound: DNS resolution and caller-supplied services have their own behavior. Use the upstream AWS-LC backend explicitly at the application's root. See [TLS probe](examples/tls-probe) and the upstream TLS documentation; Blood's wrapper is pre-alpha and not independently audited. The library does not ship custom cryptography, modify system trust stores or permit insecure fallbacks.
 
 ### Optional HTTP adapter
 

@@ -3,7 +3,7 @@ Package {
     version: "0.2.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
-        Dep { name: "blood_ratelimit", source: .Path { path: "../limiter" }, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "blood_ratelimit", caps: [.Clock, .Fs, .Net, .Random] },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
     ]
 }

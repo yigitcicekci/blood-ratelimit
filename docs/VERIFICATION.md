@@ -53,3 +53,12 @@ Clean checkout of v0.0.1 plus v0.2.0 changes. Blood 0.0.30 official archive chec
 Each independent trial had a 10-token budget or burst, weight 1 or 3, and a 60-second reset/full-token refill. Latency comes from monotonic time around the native API call (not process startup or connection establishment). The single-host scheduler produced variability; these figures do not establish production p99 or comparative Redis/Valkey throughput. Key memory is the datastore's MEMORY USAGE for that test key, not total process memory.
 
 Remaining limitations: no production or HA verification, no Redis Cluster/Sentinel/failover guarantee, no multi-policy atomic admission, no arbitrary-clock-safety claim, no other OS verified. Remote CI results are tracked separately in GitHub.
+
+### Independent review and hardening
+
+Three independent AI reviewer scopes were requested: algorithm/data integrity, HTTP/TLS security, and CI/testing/package reproducibility. They did not post human-style GitHub approvals or change the code.
+
+- Algorithm review reproduced the shortened live TTL edge case with a native client and real Redis. The follow-up rejects TTLs inconsistent with stored virtual debt and elapsed server time (1 ms tolerance), and rejects impossible smooth-budget zero-reset/zero-retry replies. Independent re-review exercised 20,000 mixed-rate actual EVAL calls on each of Redis and Valkey (40,000 total), including short windows, fractional and high rates, long refill horizons and random weights. No false invalid-state errors were observed; both correctly rejected the seeded shortened TTL.
+- Security review independently executed native TLS and two HTTP instances over a fresh Redis fixture: forged forwarding/user-ID headers could not bypass the demo quota; wrong HTTP method returned 405; Redis stopped -> 503 but health stayed 200. CA/hostname/plaintext/unbounded timeout rejection passed. No blocking issue; documentation clarifies DNS/caller-service timing limits.
+- External consumer smoke: a separate package installed the core by the reviewed Git SHA, accepted only explicit capability grants, and passed frozen check and native public API import test (1/1).
+- After the TTL hardening, full native suites passed 15/15 on each datastore, all 4,800 multiprocess admissions still matched their quotas and one-EVAL counts, both HTTP and TLS suites passed. The preceding local timing table was taken before the hardening; do not compare it as a controlled before/after benchmark.

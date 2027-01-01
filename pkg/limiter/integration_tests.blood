@@ -196,3 +196,21 @@ test "generated weighted sequences agree with independent burst model" {
         }
     }
 }
+
+@tag("integration")
+test "distributed rate budget rejects externally shortened debt TTL" {
+    provide { std.sys.Host, tls.Disabled } {
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let c = redis.Client.connect_url(url)?
+        defer c.close()
+        let scope = std.Uuid.text(std.Uuid.v4()?)
+        let policy = RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 }
+        let key = "blood-rl:v2:rate:${scope.len()}:$scope:1:60000:10:subject"
+        let _ = c.eval("local t=redis.call('TIME');local now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000);return redis.call('SET',KEYS[1],string.format('600000:%.0f',now),'PX',10000)", [key.clone()], [])?
+        let malformed = try consume_rate(mut c, scope, "subject", policy, 1)
+        assert malformed == .Err(Error.InvalidState)
+        let ttl = c.pttl(key)?
+        assert ttl > 0 && ttl <= 10000
+        let _ = c.del(key)?
+    }
+}
