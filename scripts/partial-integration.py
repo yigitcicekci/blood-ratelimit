@@ -50,9 +50,12 @@ def main():
         def key(scope):
             return f"blood-rl:v2:rate:{len(scope)}:{scope}:1:60000:10:same"
 
-        def invoke(binary, address, scope, mode, timeout=10):
+        def invoke(binary, address, scope, mode, timeout=10, *, expect_unavailable=False):
+            command = [binary, address, scope, str(mode)]
+            if expect_unavailable:
+                command.append("must-unavailable")
             try:
-                return subprocess.run([binary, address, scope, str(mode)], capture_output=True, text=True, timeout=timeout)
+                return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
             except subprocess.TimeoutExpired:
                 raise RuntimeError("Native partial fixture probe timed out") from None
 
@@ -115,7 +118,9 @@ def main():
                         require(owned() and cli_call("SCRIPT", "FLUSH", "SYNC") == "OK", "Owned cache flush failed")
                     drop_command = b"EVALSHA" if cache == "warm" else b"EVAL"
                     commands = []
+                    errors = []
                     dropped = threading.Event()
+                    client_done = threading.Event()
                     lock = threading.Lock()
 
                     class Relay(socketserver.BaseRequestHandler):
@@ -138,15 +143,24 @@ def main():
                                                     raise AssertionError("Missing committed partial debt")
                                                 dropped.set()
                                                 if failure == "timeout":
-                                                    time.sleep(.8)
+                                                    # Keep the socket open and withhold the committed
+                                                    # reply until the native client finishes or its
+                                                    # watchdog expires; no fixed timing sleep.
+                                                    if not client_done.wait(timeout=12):
+                                                        raise RuntimeError("Client did not finish after withheld reply")
                                                     continue
                                                 return
                                             self.request.sendall(reply)
                             except (EOFError, OSError):
                                 pass
+                            except Exception as error:
+                                with lock:
+                                    errors.append(type(error).__name__)
 
                     class Proxy(socketserver.ThreadingTCPServer):
-                        daemon_threads = True
+                        # Join all bounded relay handlers at context exit before
+                        # examining observed commands (including any retries).
+                        daemon_threads = False
                         allow_reuse_address = True
 
                     started = time.monotonic()
@@ -156,12 +170,13 @@ def main():
                         proxy_url = (f"redis://default:{password}@127.0.0.1:{proxy.server_address[1]}/0"
                                      "?connect_timeout_ms=1000&read_timeout_ms=250&write_timeout_ms=1000")
                         try:
-                            proc = invoke(args.binary, proxy_url, scope, 4)
-                            time.sleep(.9)
+                            proc = invoke(args.binary, proxy_url, scope, 4, expect_unavailable=True)
                         finally:
+                            client_done.set()
                             proxy.shutdown()
                             flow.join(timeout=5)
-                    require(dropped.is_set() and proc.returncode > 0, f"Expected failed response after committed grant: {cache}/{failure}")
+                    require(dropped.is_set() and not errors and proc.returncode == 0 and proc.stdout.strip() == "Unavailable",
+                            f"Expected typed Unavailable after committed grant: {cache}/{failure}, relay_errors={errors}")
                     require(commands.count(b"EVALSHA") == 1 and commands.count(b"EVAL") == (1 if cache == "cold" else 0),
                             "Ambiguous grant replayed")
                     debt(scope, 4, started)
