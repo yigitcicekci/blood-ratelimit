@@ -1,0 +1,137 @@
+namespace blood_ratelimit
+
+// One bounded canonical string represents strictly increasing timestamp
+// entries, merged per millisecond. Bound STRLEN before GET; all stored entries
+// (even logically expired ones) must be valid relative to the last write.
+// One SET PX on a successful admission ensures state and TTL change together.
+priv const EXACT_SLIDING: str = """
+local commit = ARGV[1] == '1'
+local limit = tonumber(ARGV[2])
+local window = tonumber(ARGV[3])
+local weight = tonumber(ARGV[4])
+local key = KEYS[1]
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+-- Retain exact integer arithmetic even for sums with the full window.
+if now < 0 or now > 9007199168340991 then return {-1} end
+local cutoff = now - window
+local size = redis.call('STRLEN', key)
+-- 16 decimal timestamp digits + ':' + 4 weight digits + ';' per entry.
+if size > limit * 22 then return {-1} end
+local raw = redis.call('GET', key)
+local times = {}
+local costs = {}
+local used = 0
+if raw then
+  if size == 0 then return {-1} end
+  local pos = 1
+  local first
+  local last = -1
+  local total = 0
+  while pos <= size do
+    local head, tail, stamp, charge = string.find(raw, '^(%d+):(%d+);', pos)
+    if head ~= pos or #stamp > 16 or #charge > 4 then return {-1} end
+    local ms = tonumber(stamp)
+    local units = tonumber(charge)
+    if not ms or not units or ms < 0 or ms > now or ms <= last or
+        units < 1 or units > limit or string.format('%.0f', ms) ~= stamp or
+        string.format('%.0f', units) ~= charge then return {-1} end
+    first = first or ms
+    last = ms
+    total = total + units
+    if total > limit then return {-1} end
+    if ms > cutoff then
+      times[#times + 1] = ms
+      costs[#costs + 1] = units
+      used = used + units
+    end
+    pos = tail + 1
+  end
+  -- A valid admission always removes events already expired at its timestamp.
+  local ttl = redis.call('PTTL', key)
+  local expected_ttl = last + window - now
+  if first <= last - window or expected_ttl < 0 or ttl < 0 or
+      ttl > window or math.abs(ttl - expected_ttl) > 1 then return {-1} end
+end
+local remaining = limit - used
+local reset = #times > 0 and times[#times] + window - now or 0
+if weight > remaining then
+  local needed = weight - remaining
+  for i, units in ipairs(costs) do
+    needed = needed - units
+    if needed <= 0 then
+      return {0, remaining, reset, times[i] + window - now}
+    end
+  end
+  return {-1}
+end
+if commit then
+  local tail = #times
+  if tail > 0 and times[tail] == now then
+    costs[tail] = costs[tail] + weight
+  else
+    times[tail + 1] = now
+    costs[tail + 1] = weight
+  end
+  local encoded = {}
+  for i, ms in ipairs(times) do
+    encoded[i] = string.format('%.0f:%.0f;', ms, costs[i])
+  end
+  redis.call('SET', key, table.concat(encoded), 'PX', window)
+  remaining = remaining - weight
+  reset = window
+end
+return {1, remaining, reset, 0}
+"""
+
+priv const EXACT_SLIDING_SHA: str = "e832b19fc923c7ef67a3e981d9bc987d4fb75f06"
+
+priv fn exact_sliding_quota(mut client: redis.Client, move key: str, policy: ExactSlidingPolicy, weight: u64, commit: bool) -> BudgetDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = run_script(mut client, EXACT_SLIDING, EXACT_SLIDING_SHA, [key], [if commit { "1" } else { "0" }, "${policy.limit}", "${policy.window_ms}", "$weight"], !commit)?
+    decode_exact_sliding(reply, policy, weight, commit)?
+}
+
+priv fn reset_exact_sliding_key(mut client: redis.Client, key: str) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let removed = client.del(key) catch { _ => fail .Unavailable }
+    decode_reset_count(removed)?
+}
+
+priv fn decode_exact_sliding(reply: redis.Value, policy: ExactSlidingPolicy, weight: u64, commit: bool) -> BudgetDecision fails { Error } {
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() != 4 { fail .InvalidState }
+    let .Int(eligible) = values[0] else { fail .InvalidState }
+    let .Int(remaining) = values[1] else { fail .InvalidState }
+    let .Int(reset) = values[2] else { fail .InvalidState }
+    let .Int(retry) = values[3] else { fail .InvalidState }
+    if (eligible != 0 && eligible != 1) || remaining < 0 || reset < 0 || retry < 0 { fail .InvalidState }
+    let rem = remaining.to_u64()
+    let ttl = reset.to_u64()
+    let delay = retry.to_u64()
+    if rem > policy.limit || ttl > policy.window_ms || delay > ttl || ((rem == policy.limit) != (ttl == 0)) {
+        fail .InvalidState
+    }
+    if eligible == 1 {
+        if delay != 0 || (commit && (rem > policy.limit - weight || ttl != policy.window_ms)) || (!commit && rem < weight) {
+            fail .InvalidState
+        }
+    } else if rem >= weight || delay == 0 {
+        fail .InvalidState
+    }
+    BudgetDecision { eligible: eligible == 1, remaining: rem, reset_ms: ttl, retry_after_ms: delay }
+}
+
+test "exact sliding decoder rejects malformed or impossible decision values" {
+    let policy = ExactSlidingPolicy { limit: 4, window_ms: 1000 }
+    assert (try decode_exact_sliding(.Array([.Int(-1)]), policy, 2, true)) == .Err(Error.InvalidState)
+    assert (try decode_exact_sliding(.Array([.Int(1), .Int(3), .Int(1000), .Int(0)]), policy, 2, true)) == .Err(Error.InvalidState)
+    assert (try decode_exact_sliding(.Array([.Int(1), .Int(2), .Int(999), .Int(0)]), policy, 2, true)) == .Err(Error.InvalidState)
+    assert (try decode_exact_sliding(.Array([.Int(0), .Int(1), .Int(1000), .Int(0)]), policy, 2, false)) == .Err(Error.InvalidState)
+    assert (try decode_exact_sliding(.Array([.Int(1), .Int(4), .Int(1000), .Int(0)]), policy, 2, false)) == .Err(Error.InvalidState)
+    assert (try decode_exact_sliding(.Array([.Int(1), .Int(2), .Int(0), .Int(0)]), policy, 2, false)) == .Err(Error.InvalidState)
+    assert decode_exact_sliding(.Array([.Int(0), .Int(1), .Int(900), .Int(150)]), policy, 2, true)? == BudgetDecision { eligible: false, remaining: 1, reset_ms: 900, retry_after_ms: 150 }
+    assert decode_exact_sliding(.Array([.Int(1), .Int(4), .Int(0), .Int(0)]), policy, 2, false)? == BudgetDecision { eligible: true, remaining: 4, reset_ms: 0, retry_after_ms: 0 }
+}
+
+test "exact sliding script digest matches exact source bytes" {
+    assert std.text.to_hex(std.crypto.sha1(std.bytes.of_str(EXACT_SLIDING)).to_vec()) == EXACT_SLIDING_SHA
+}

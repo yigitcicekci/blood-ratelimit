@@ -1,0 +1,58 @@
+namespace blood_ratelimit
+
+/// Exact weighted trailing-window event log. Bounded to 1–1024 units,
+/// 1–86,400,000ms. Separate from the approximate SlidingPolicy key family.
+@derive(Copy, Eq, Show)
+pub struct ExactSlidingPolicy {
+    pub limit: u64,
+    pub window_ms: u64,
+}
+
+/// Atomically admit a weight against the exact (now-window, now] Redis-time
+/// window. An ordinary denial does not write or extend expiry.
+pub fn consume_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let key = exact_sliding_key(scope, identity, policy, weight)?
+    let decision = exact_sliding_quota(mut client, move key, policy, weight, true)?
+    QuotaDecision { allowed: decision.eligible, remaining: decision.remaining, reset_ms: decision.reset_ms, retry_after_ms: decision.retry_after_ms }
+}
+
+/// Exact noncharging snapshot. Eligibility is not an authorization or reservation.
+pub fn peek_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy, weight: u64) -> BudgetDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let key = exact_sliding_key(scope, identity, policy, weight)?
+    exact_sliding_quota(mut client, move key, policy, weight, false)?
+}
+
+/// Trusted operator only: delete one exact scoped policy key. No wildcard
+/// matching, automatic reset on failures, or retry of ambiguous deletions.
+pub fn reset_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let key = exact_sliding_key(scope, identity, policy, 1)?
+    reset_exact_sliding_key(mut client, key)?
+}
+
+/// Pure calculation of the existing exact-log key's Redis Cluster slot.
+/// The caller must select a trusted direct connection for this slot.
+pub fn cluster_slot_exact_sliding(scope: str, identity: str, policy: ExactSlidingPolicy) -> u16 fails { Error } {
+    redis_key_slot(exact_sliding_key(scope, identity, policy, 1)?)
+}
+
+priv fn exact_sliding_key(scope: str, identity: str, policy: ExactSlidingPolicy, weight: u64) -> str fails { Error } {
+    if policy.limit == 0 || policy.limit > 1024 || policy.window_ms == 0 || policy.window_ms > 86_400_000 || weight == 0 || weight > policy.limit {
+        fail .InvalidPolicy
+    }
+    validate_identity(scope, identity)?
+    "blood-rl:v5:exact-sliding:${scope.len()}:$scope:${policy.limit}:${policy.window_ms}:$identity"
+}
+
+test "exact sliding key family is independently scoped and bounded" {
+    let policy = ExactSlidingPolicy { limit: 1024, window_ms: 86_400_000 }
+    assert exact_sliding_key("a:b", "actor", policy, 1)? == "blood-rl:v5:exact-sliding:3:a:b:1024:86400000:actor"
+    assert exact_sliding_key("a:b", "actor", policy, 1)? == exact_sliding_key("a:b", "actor", policy, 1024)?
+    assert exact_sliding_key("a", "b:actor", policy, 1)? != exact_sliding_key("a:b", "actor", policy, 1)?
+    assert exact_sliding_key("a", "actor", policy, 1)? != exact_sliding_key("a", "actor", ExactSlidingPolicy { limit: 1023, window_ms: 86_400_000 }, 1)?
+    assert (try exact_sliding_key("a", "actor", policy, 0)) == .Err(Error.InvalidPolicy)
+    assert (try exact_sliding_key("a", "actor", policy, 1025)) == .Err(Error.InvalidPolicy)
+    assert (try exact_sliding_key("a", "actor", ExactSlidingPolicy { limit: 1025, window_ms: 1000 }, 1)) == .Err(Error.InvalidPolicy)
+    assert (try exact_sliding_key("a", "actor", ExactSlidingPolicy { limit: 1, window_ms: 86_400_001 }, 1)) == .Err(Error.InvalidPolicy)
+    assert (try exact_sliding_key("", "actor", policy, 1)) == .Err(Error.InvalidIdentity)
+    assert cluster_slot_exact_sliding("{tenant}:api", "actor", policy)? == 14419
+}

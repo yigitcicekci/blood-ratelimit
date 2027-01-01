@@ -34,3 +34,8 @@ pid=""
 TLS_PROBE="$PWD/build/tls-probe" bash scripts/tls-integration.sh
 
 python3 scripts/response-loss.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe"
+
+# Separate bounded v5 fixture owns its own loopback datastores and test probe.
+mkdir -p build
+blood build load_probe.exact_sliding.main --release -o build/exact-sliding-probe --frozen
+python3 scripts/exact-sliding-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/exact-sliding-probe"

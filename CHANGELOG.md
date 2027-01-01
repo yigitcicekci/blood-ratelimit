@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.8.0 (experimental; unreleased)
+## 0.9.0 (experimental; unreleased)
+
+- Add an opt-in bounded weighted exact sliding-window log, separate v5 key family, read-only inspection, exact scoped reset and pure Cluster slot calculation. The existing approximate v3 counter and all v1–v4 APIs and data remain unchanged.
+- The exact API is standalone, not a combined-budget policy. Caps: 1,024 whole units, 24-hour window and 22,528 encoded bytes per budget. No silent migration, replay or durable failover claim.
+- Add real exact-window weighted model, contention, expiry, ACL, script-cache and lost-response tests to shared native verification; external consumer smoke checks the new public type and slot helper.
+- Add opt-in extended compatibility and reproducible capacity/reference/endurance verification workflows. Advertise only evidence from actual exact-revision runs; Blood 0.0.30 and this candidate remain experimental.
+
+## 0.8.0 (experimental; development milestone)
 
 - Document the public API, Redis data and operational contract; add pinned v0.7/candidate upgrade and rollback checks on real Redis and Valkey, and release metadata verification.
 - Add private vulnerability reporting, contribution guidance and a release/support policy. Pin both source packages and example manifests to the same candidate version, with a CI metadata check.
