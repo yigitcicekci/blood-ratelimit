@@ -185,12 +185,28 @@ library decides whether to allow an over-limit request (see the exact npm
 `lib/RateLimiterRedis.js` and `lib/RateLimiterStoreAbstract.js`).
 That behavior is not equivalent to Blood's normal-denial no-debit contract.
 [Go's `redis_rate`](https://github.com/go-redis/redis_rate) implements GCRA
-rather than this fixed-window workload; its matched comparison requires a
-separate timing/refill oracle and is not included here. Neither library
-comparison implies interchangeable multi-budget all-or-nothing semantics.
+rather than this fixed-window workload; its separate matched comparison uses
+a timing/refill oracle described below. Neither library comparison implies
+interchangeable multi-budget all-or-nothing semantics.
 
 No cross-language speed ranking follows from one local run. Pin the package
 lock and runtime/compiler versions, use the same isolated host/datastore
 build, execute workloads sequentially in alternating order, and repeat trials
 to assess variability. Do not compare Node reference timings against Blood's
 denied, mixed or multi-budget measurements.
+
+### Optional matched Go accepted-path GCRA reference
+
+The isolated [Go reference lab](go-reference/README.md) compares only the
+accepted single-budget GCRA path with pinned `redis_rate/v10@v10.0.1`,
+`go-redis/v9@v9.0.2` and official checksum-verified Go 1.27.5. It uses its
+own independent time/debt/TAT and expiry oracle, not the fixed-window counter
+oracle above. Run the native Blood and Go probes sequentially on the same
+host and separately owned datastore instances; short benchmark CI performs
+this paired smoke with 100 identities, four workers and three seconds per
+worker, while the one-hour profile remains Blood-only. The compiler/module
+versions, executable hashes, actual duration, all 100 states and expiry
+deadlines, and zero denials/evictions are verified. Consult the
+[Go fixture instructions](go-reference/README.md) for exact commands,
+millisecond tolerance, different storage/key representations and limitations.
+No speed ranking, denial-path or fault-handling equivalence follows.

@@ -5,7 +5,9 @@ on:
       - '.github/workflows/benchmark.yml'
       - 'docs/BENCHMARK_VERIFICATION.md'
       - 'examples/load-probe/benchmark.blood'
+      - 'examples/load-probe/gcra_benchmark.blood'
       - 'scripts/benchmark-capacity.py'
+      - 'scripts/benchmark-gcra-reference.py'
       - 'benchmarks/**'
   workflow_dispatch:
   workflow_call:
@@ -194,6 +196,91 @@ jobs:
             cat "$native"
             echo '```'
             echo 'Node reference'
+            echo '```json'
+            cat "$reference"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Matched accepted-only Go GCRA reference smoke
+        if: inputs.profile != 'one-hour'
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+          GOWORK: 'off'
+          CGO_ENABLED: '0'
+        run: |
+          go_root="$RUNNER_TEMP/gcra-go"
+          mkdir -p "$go_root"
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 https://go.dev/dl/go1.27.5.linux-amd64.tar.gz -o "$RUNNER_TEMP/gcra-go.tar.gz"
+          echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  $RUNNER_TEMP/gcra-go.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gcra-go.tar.gz" -C "$go_root"
+          export PATH="$go_root/go/bin:$PATH"
+          export GOROOT="$go_root/go"
+          export GOMODCACHE="$RUNNER_TEMP/gcra-gomod" GOCACHE="$RUNNER_TEMP/gcra-gocache"
+          go version
+          test "$(go env GOVERSION)" = go1.27.5
+          (
+            cd benchmarks/go-reference
+            go mod download
+            go mod verify
+            go list -mod=readonly -m all
+            go vet -mod=readonly ./...
+            go build -mod=readonly -trimpath -o "$GITHUB_WORKSPACE/build/gcra-go-reference" .
+          )
+          git diff --exit-code -- benchmarks/go-reference/go.mod benchmarks/go-reference/go.sum
+          go version -m build/gcra-go-reference | tee "$RUNNER_TEMP/gcra-go-build.txt"
+          grep -F 'go1.27.5' "$RUNNER_TEMP/gcra-go-build.txt"
+          grep -F $'dep\tgithub.com/go-redis/redis_rate/v10\tv10.0.1' "$RUNNER_TEMP/gcra-go-build.txt"
+          grep -F $'dep\tgithub.com/redis/go-redis/v9\tv9.0.2' "$RUNNER_TEMP/gcra-go-build.txt"
+          blood build load_probe.gcra_benchmark.main --release -o build/gcra-blood-probe --frozen
+          git diff --exit-code -- package.lock
+          sha256sum build/gcra-blood-probe build/gcra-go-reference
+          native="$RUNNER_TEMP/gcra-blood.json"
+          reference="$RUNNER_TEMP/gcra-go.json"
+          # Separate fresh fixtures using the same server binary and runner.
+          python3 scripts/benchmark-gcra-reference.py --reference blood --backend "$REDIS_SERVER" \
+            --binary build/gcra-blood-probe --seconds 3 --workers 4 | tee "$native"
+          python3 scripts/benchmark-gcra-reference.py --reference go --backend "$REDIS_SERVER" \
+            --binary build/gcra-go-reference --seconds 3 --workers 4 | tee "$reference"
+          python3 - "$native" "$reference" "$BACKEND" <<'PY'
+          import hashlib, json, pathlib, sys
+          from decimal import Decimal
+          expected_backend = {"redis": "7.4.12", "valkey": "8.1.13"}[sys.argv[3]]
+          for engine, path, binary in zip(("blood", "go"), sys.argv[1:3],
+                                           ("build/gcra-blood-probe", "build/gcra-go-reference")):
+              r = json.loads(pathlib.Path(path).read_text())
+              assert r["reference"] == engine and r["workload"] == "accepted"
+              assert r["identities"] == 100 and r["budgets"] == 1 and r["workers"] == 4
+              assert r["policy"] == {"tokens": 1, "period_ms": 1000, "burst": 50000,
+                                     "seed_weight": 1000, "request_weight": 1}
+              assert r["environment"]["backend_version"] == expected_backend
+              assert r["environment"]["machine"] == "x86_64"
+              assert r["environment"]["probe_sha256"] == hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()
+              assert r["seed_script_commands"] == {"eval": 1, "evalsha": 100, "eval_ro": 0, "evalsha_ro": 0}
+              warm = r["warm_existing_keys"]
+              assert warm["requested_seconds_per_worker"] == 3
+              assert warm["all_workers_completed_duration"] and len(warm["actual_worker_elapsed_s"]) == 4
+              assert min(warm["actual_worker_elapsed_s"]) >= 3 and warm["workers_reaching_attempt_cap"] == 0
+              assert warm["attempts"] == warm["admitted"] > 0 and warm["denied"] == warm["evictions"] == 0
+              assert warm["datastore_key_count"] == 100
+              assert warm["script_commands"] == {"eval": 0, "evalsha": warm["attempts"], "eval_ro": 0, "evalsha_ro": 0}
+              audit = r["state_audit"]
+              assert audit["verified_state_keys"] == audit["identities_with_admission"] == 100
+              assert 0 < audit["min_admissions_per_identity"] <= audit["max_admissions_per_identity"] <= 49000
+              tolerance = Decimal(0 if engine == "blood" else 1)
+              assert Decimal(audit["tat_tolerance_ms"]) == tolerance
+              assert Decimal(0) <= Decimal(audit["max_tat_error_ms"]) <= tolerance
+          PY
+          {
+            echo "### $BACKEND: matched accepted-only GCRA smoke (not a performance ranking)"
+            echo 'Go build metadata'
+            echo '```text'
+            cat "$RUNNER_TEMP/gcra-go-build.txt"
+            echo '```'
+            echo 'Blood GCRA'
+            echo '```json'
+            cat "$native"
+            echo '```'
+            echo 'Go GCRA reference'
             echo '```json'
             cat "$reference"
             echo '```'
