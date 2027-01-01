@@ -1,0 +1,126 @@
+namespace blood_ratelimit
+
+/// Redis Cluster CRC16/XMODEM slot for the exact existing validated budget key.
+/// This only computes a slot; it does not discover a node or alter a key.
+pub fn cluster_slot(budget: Budget) -> u16 fails { Error } {
+    let prepared = prepare_budget(budget.scope, budget.identity, budget.policy, budget.weight)?
+    redis_key_slot(prepared.key)
+}
+
+/// Validate a bounded, duplicate-free batch and require one shared slot.
+/// Cross-slot requests fail before any Redis I/O.
+pub fn cluster_slot_all(budgets: [Budget]) -> u16 fails { Error } {
+    let prepared = prepare_budgets(budgets)?
+    require_same_slot(prepared)?
+}
+
+/// Compute the shared slot of a dynamic policy and its exact actor counter.
+/// No policy lookup is performed. A caller can use this to route a subsequent
+/// operation to the slot owner. Untagged keys might not be colocated.
+pub fn cluster_slot_dynamic(scope: str, policy_id: str, identity: str) -> u16 fails { Error } {
+    let policy = dynamic_policy_key(scope, policy_id)?
+    let counter = dynamic_counter_key(scope, policy_id, identity)?
+    let slot = redis_key_slot(policy)
+    if redis_key_slot(counter) != slot { fail .InvalidPolicy }
+    slot
+}
+
+/// Checked combined admission on a connection already routed to the slot owner.
+/// No topology discovery, MOVED/ASK retry, or cross-slot transaction emulation.
+pub fn consume_all_cluster(mut client: redis.Client, budgets: [Budget]) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let prepared = prepare_budgets(budgets)?
+    let _ = require_same_slot(prepared)?
+    consume_prepared(mut client, prepared, true)?
+}
+
+/// Checked read-only inspection on a connection already routed to the slot owner.
+pub fn peek_all_cluster(mut client: redis.Client, budgets: [Budget]) -> Inspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let prepared = prepare_budgets(budgets)?
+    let _ = require_same_slot(prepared)?
+    let snapshot = consume_prepared(mut client, prepared, false)?
+    Inspection { eligible: snapshot.allowed, retry_after_ms: snapshot.retry_after_ms, budgets: snapshot.budgets }
+}
+
+priv fn require_same_slot(budgets: [PreparedBudget]) -> u16 fails { Error } {
+    if budgets.is_empty() { fail .InvalidPolicy }
+    let slot = redis_key_slot(budgets[0].key)
+    for budget in budgets {
+        if redis_key_slot(budget.key) != slot { fail .InvalidPolicy }
+    }
+    slot
+}
+
+/// Redis uses only the first opening brace and first closing brace after it.
+/// An empty or unterminated first pair hashes the complete key, including braces.
+/// Operate on UTF-8 bytes, not Unicode scalar values.
+priv fn redis_key_slot(key: str) -> u16 {
+    let start = 0u64
+    let end = key.len()
+    for i in 0..key.len() {
+        if key.byte(i) == 123 {
+            for j in (i + 1)..key.len() {
+                if key.byte(j) == 125 {
+                    if j > i + 1 {
+                        start = i + 1
+                        end = j
+                    }
+                    break
+                }
+            }
+            break
+        }
+    }
+    // Use a u32 accumulator to avoid overflowing a u16 during each shift.
+    // The mask retains exactly the 16 bits of CRC16/XMODEM (poly 0x1021).
+    let crc = 0u32
+    for i in start..end {
+        crc ^= key.byte(i).to_u32() << 8
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = ((crc << 1) ^ 0x1021) & 0xffff
+            } else {
+                crc = (crc << 1) & 0xffff
+            }
+        }
+    }
+    (crc & 0x3fff).to_u16()
+}
+
+test "cluster slot uses Redis CRC16 XMODEM and exact first brace semantics" {
+    assert redis_key_slot("123456789") == 12739
+    assert redis_key_slot("foo") == 12182
+    assert redis_key_slot("bar") == 5061
+    assert redis_key_slot("{user1000}.following") == 3443
+    assert redis_key_slot("{user1000}.followers") == 3443
+    assert redis_key_slot("foo{}{bar}") == 8363
+    assert redis_key_slot("foo{bar}{zap}") == 5061
+    assert redis_key_slot("foo{{bar}}zap") == 4015
+    assert redis_key_slot("foo{bar") == 15278
+    assert redis_key_slot("a}b{tag}") == 8338
+    assert redis_key_slot("book:{müra}:x") == 2556
+    assert redis_key_slot("foo{🦀}x") == 11541
+}
+
+test "cluster slots use exact legacy and dynamic keys and reject cross-slot duplicates" {
+    let fixed = Budget { scope: "{tenant}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 }
+    let rate = Budget { scope: "{tenant}:api", identity: "actor", policy: .Rate(RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 }), weight: 1 }
+    let sliding = Budget { scope: "{tenant}:api", identity: "actor", policy: .Sliding(SlidingPolicy { limit: 10, window_ms: 60_000 }), weight: 1 }
+    assert cluster_slot(fixed)? == 14419
+    assert cluster_slot(rate)? == 14419
+    assert cluster_slot(sliding)? == 14419
+    assert cluster_slot_all([fixed, rate, sliding])? == 14419
+    assert cluster_slot_dynamic("{tenant}:api", "policy", "actor")? == 14419
+    assert (try cluster_slot_dynamic("tenant", "api", "actor")) == .Err(Error.InvalidPolicy)
+    let mixed = [
+        Budget { scope: "{foo}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 },
+        Budget { scope: "{bar}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 },
+    ]
+    assert (try cluster_slot_all(mixed)) == .Err(Error.InvalidPolicy)
+    let duplicates = [
+        Budget { scope: "{tenant}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 },
+        Budget { scope: "{tenant}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 2 },
+    ]
+    assert (try cluster_slot_all(duplicates)) == .Err(Error.InvalidPolicy)
+    assert (try cluster_slot_all([])) == .Err(Error.InvalidPolicy)
+    assert (try cluster_slot(Budget { scope: "{tenant}:api", identity: "", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 })) == .Err(Error.InvalidIdentity)
+}

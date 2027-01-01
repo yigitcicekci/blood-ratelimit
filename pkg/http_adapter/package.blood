@@ -1,6 +1,6 @@
 Package {
     name: "blood_ratelimit_http"
-    version: "0.6.0"
+    version: "0.7.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "blood_ratelimit", caps: [.Clock, .Fs, .Net, .Random] },

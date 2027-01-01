@@ -1,0 +1,97 @@
+namespace blood_ratelimit
+
+/// Repository executes only fixed read-only Sentinel/ROLE commands on the
+/// caller's existing client; no returned string is used as a connection URI.
+priv fn sentinel_primary_endpoint(mut client: redis.Client, master_name: str) -> SentinelEndpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = client.cmd_strs(["SENTINEL", "GET-MASTER-ADDR-BY-NAME", master_name.clone()]) catch { _ => fail .Unavailable }
+    decode_sentinel_endpoint(reply)?
+}
+
+priv fn observe_primary_role(mut client: redis.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let reply = client.cmd_strs(["ROLE"]) catch { _ => fail .Unavailable }
+    decode_primary_role(reply)?
+}
+
+/// Redis/Valkey Sentinel and ROLE use bulk strings for endpoint fields.
+priv fn strict_topology_text(value: redis.Value, max_bytes: u64) -> str fails { Error } {
+    let .Bulk(bytes) = value else { fail .InvalidState }
+    if bytes.is_empty() || bytes.len() > max_bytes { fail .InvalidState }
+    std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail .InvalidState }
+}
+
+priv fn topology_decimal(value: redis.Value, max_bytes: u64) -> u64 fails { Error } {
+    let text = strict_topology_text(value, max_bytes)?
+    if text.len() > 1 && text.byte(0) == 48 { fail .InvalidState }
+    for i in 0..text.len() {
+        if text.byte(i) < 48 || text.byte(i) > 57 { fail .InvalidState }
+    }
+    std.num.parse_u64(text) catch { _ => fail .InvalidState }
+}
+
+priv fn topology_port(value: redis.Value) -> u16 fails { Error } {
+    let port = topology_decimal(value, 5)?
+    if port == 0 || port > 65535 { fail .InvalidState }
+    port.to_u16()
+}
+
+priv fn decode_sentinel_endpoint(reply: redis.Value) -> SentinelEndpoint fails { Error } {
+    // Unknown master name yields a null response; it is not a usable endpoint.
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() != 2 { fail .InvalidState }
+    let host = strict_topology_text(values[0], 253)?
+    if !valid_sentinel_host(host) { fail .InvalidState }
+    let port = topology_port(values[1])?
+    SentinelEndpoint { host, port }
+}
+
+priv fn decode_primary_role(reply: redis.Value) fails { Error } {
+    let .Array(values) = reply else { fail .InvalidState }
+    if values.len() != 3 || strict_topology_text(values[0], 8)? != "master" { fail .InvalidState }
+    let .Int(offset) = values[1] else { fail .InvalidState }
+    if offset < 0 { fail .InvalidState }
+    let .Array(replicas) = values[2] else { fail .InvalidState }
+    if replicas.len() > 64 { fail .InvalidState }
+    // Replica tuples are metadata only. Never return or follow them.
+    for replica in replicas {
+        let .Array(fields) = replica else { fail .InvalidState }
+        if fields.len() != 3 { fail .InvalidState }
+        let host = strict_topology_text(fields[0], 253)?
+        for i in 0..host.len() {
+            let b = host.byte(i)
+            if !ascii_alnum(b) && b != 45 && b != 46 && b != 58 { fail .InvalidState }
+        }
+        let _ = topology_port(fields[1])?
+        let replica_offset = topology_decimal(fields[2], 19)?
+        if replica_offset > 9223372036854775807 { fail .InvalidState }
+    }
+}
+
+priv fn topology_bulk(value: str) -> redis.Value {
+    .Bulk(std.bytes.of_str(value))
+}
+
+test "sentinel endpoint decode rejects malformed unsafe and noncanonical reply" {
+    let valid = decode_sentinel_endpoint(.Array([topology_bulk("db.example"), topology_bulk("6379")]))?
+    assert valid.host == "db.example" && valid.port == 6379
+    assert (try decode_sentinel_endpoint(.Null)).is_err()
+    assert (try decode_sentinel_endpoint(.Array([topology_bulk("host")]))).is_err()
+    assert (try decode_sentinel_endpoint(.Array([topology_bulk("host"), .Int(6379)]))).is_err()
+    assert (try decode_sentinel_endpoint(.Array([.SimpleString("host"), topology_bulk("6379")]))).is_err()
+    assert (try decode_sentinel_endpoint(.Array([.Bulk([255u8]), topology_bulk("6379")]))).is_err()
+    for port in ["0", "01", "6379 ", "65536", "+1", "-1", "1.5", "1e2", "999999"] {
+        assert (try decode_sentinel_endpoint(.Array([topology_bulk("host"), topology_bulk(port)]))).is_err()
+    }
+    for host in ["user@host", "host:6379", "host\n", "host/path", "[::1]"] {
+        assert (try decode_sentinel_endpoint(.Array([topology_bulk(host), topology_bulk("6379")]))).is_err()
+    }
+}
+
+test "ROLE observation requires complete master reply and valid replica metadata" {
+    decode_primary_role(.Array([topology_bulk("master"), .Int(0), .Array([])]))?
+    decode_primary_role(.Array([topology_bulk("master"), .Int(10), .Array([.Array([topology_bulk("127.0.0.1"), topology_bulk("6380"), topology_bulk("10")])])]))?
+    assert (try decode_primary_role(.Array([topology_bulk("slave"), .Int(0), .Array([])]))).is_err()
+    assert (try decode_primary_role(.Array([topology_bulk("sentinel"), .Array([])]))).is_err()
+    assert (try decode_primary_role(.Array([topology_bulk("master"), .Int(-1), .Array([])]))).is_err()
+    assert (try decode_primary_role(.Array([topology_bulk("master"), .Int(0), .Int(0)]))).is_err()
+    assert (try decode_primary_role(.Array([topology_bulk("master"), .Int(0), .Array([.Array([topology_bulk("host"), topology_bulk("01"), topology_bulk("0")])])]))).is_err()
+}

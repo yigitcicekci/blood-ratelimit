@@ -119,3 +119,10 @@ Compiler and TLS-enabled datastore versions continue to be the pinned Blood 0.0.
 - Real HTTP/TLS and previous cache miss/hit probes remain included, with no new API dependency or HTTP management endpoint.
 
 Dynamic policy configuration is persistent control-plane state, not disposable TTL data. No automatic recreation, restore or migration, no exact-once replay, no multi-policy dynamic combination, and no lost-state protection are claimed. GitHub CI and external consumer installation are separate final gates; no release/tag.
+
+
+## v0.7.0 topology and load verification
+
+The v0.7 native CI uses the same checksum-verified Blood, Redis, and Valkey releases as v0.6. The topology fixture owns local isolated nodes, tests exact existing slot keys, preflight rejection, wrong-node behavior, mixed same-slot admissions and dynamic policy placement, and a controlled Sentinel promotion of a previously observed replicated counter. The new primary is explicitly selected by the caller and verified against its configured endpoint allowlist. It then exercises cold script-cache admission. The standalone soak runs four native clients for 120 seconds per backend, verifies exactly 1,000 admissions, actual three stored counters, TTL, zero evictions and EVALSHA command counts. It records sampled native request latency and observed memory; it is not a production or cross-language benchmark.
+
+See the exact PR and main CI results for the actual executed tests and measurements. No claims are made about automatic routing, migration orchestration, unreplicated writes surviving failover, split-brain fencing or cross-slot atomicity.

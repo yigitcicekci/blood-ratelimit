@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.6.0 (experimental; unreleased)
+## 0.7.0 (experimental; unreleased)
+
+- Redis Cluster slot calculation and explicit same-slot combined admission/inspection checks, no key-format migration or automatic redirect.
+- Read-only Sentinel primary discovery against a caller-supplied trusted endpoint allowlist and observed primary role; no automatic reconnect, write replay or failover durability guarantee.
+- Native Cluster and controlled Sentinel topology fixtures plus bounded mixed-budget soak on standalone Redis/Valkey.
+
+## 0.6.0 (experimental)
 
 - Centrally stored dynamic fixed-window policies, revision-checked create/update, authoritative configuration read, stable counter keys, and no quota reset when the limit changes.
 - Exact, caller-authorized static quota reset; revision-guarded dynamic counter reset. No wildcard deletion, global reset, unauthenticated HTTP management surface, or automatic retry.

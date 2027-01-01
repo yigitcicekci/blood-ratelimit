@@ -3,6 +3,31 @@ namespace load_probe
 @derive(std.Json)
 priv struct Report { allowed: u64, latencies_ns: Vec<u64> }
 
+@derive(std.Json)
+priv struct SoakReport { attempts: u64, allowed: u64, elapsed_ns: u64, samples_ns: Vec<u64> }
+
+/// A bounded, long-running mixed-budget test probe; store only sampled latency.
+priv fn soak(mut c: redis.Client, scope: str, seconds: u64) -> SoakReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { blood_ratelimit.Error } {
+    let budgets = [
+        blood_ratelimit.Budget { scope: scope.clone(), identity: "same", policy: .Fixed(blood_ratelimit.FixedPolicy { limit: 1000, window_ms: 300_000 }), weight: 1 },
+        blood_ratelimit.Budget { scope: scope.clone(), identity: "same", policy: .Rate(blood_ratelimit.RatePolicy { tokens: 1, period_ms: 1000, burst: 2000 }), weight: 1 },
+        blood_ratelimit.Budget { scope: scope.clone(), identity: "same", policy: .Sliding(blood_ratelimit.SlidingPolicy { limit: 2000, window_ms: 3_600_000 }), weight: 1 },
+    ]
+    let attempts = 0u64
+    let allowed = 0u64
+    let samples: Vec<u64> = []
+    let start = std.sys.Clock.now()
+    let duration = seconds * 1_000_000_000
+    while std.sys.Clock.now() - start < duration {
+        let t0 = std.sys.Clock.now()
+        let result = blood_ratelimit.consume_all(mut c, budgets)?
+        if attempts % 64 == 0 { samples.push(std.sys.Clock.now() - t0) }
+        if result.allowed { allowed += 1 }
+        attempts += 1
+    }
+    SoakReport { attempts, allowed, elapsed_ns: std.sys.Clock.now() - start, samples_ns: samples }
+}
+
 pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError } {
     provide { std.sys.Host, tls.Disabled } {
         let args = std.os.args()
@@ -10,6 +35,12 @@ pub fn main() -> u8 fails { redis.Error, blood_ratelimit.Error, std.sys.IoError 
         let mode = args[2]
         let c = redis.Client.connect_url(args[0])?
         defer c.close()
+        if mode == "soak30" || mode == "soak60" || mode == "soak120" {
+            let seconds = if mode == "soak30" { 30u64 } else if mode == "soak60" { 60u64 } else { 120u64 }
+            let report = soak(mut c, args[1], seconds)?
+            std.sys.Stdio.write_out(std.json.encode(report))?
+            return 0
+        }
         if mode == "dynamic-config" {
             let update = blood_ratelimit.configure_dynamic(mut c, args[1], "same", 0, 10, 60_000)?
             let .Applied(policy) = update else { return 2 }

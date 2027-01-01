@@ -80,6 +80,7 @@ jobs:
         run: |
           mkdir -p build
           blood build load_probe.main --release -o build/load-probe --frozen
+          blood build load_probe.topology.main --release -o build/topology-probe --frozen
           blood build http_demo.main --release -o build/http-demo --frozen
           # Fetch the upstream hash-pinned native AWS-LC archive on first build.
           blood build tls_probe.main --release -o build/tls-probe
@@ -87,7 +88,10 @@ jobs:
           blood build tls_probe.main --release -o build/tls-probe --frozen
       - name: Run real database, multiprocess and TLS tests
         shell: bash
-        run: bash scripts/verify-integration.sh
+        run: |
+          bash scripts/verify-integration.sh
+          python3 scripts/topology-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/topology-probe"
+          python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe" --seconds 120
       - name: Verify standalone consumers from exact Git commit
         if: matrix.backend == 'redis'
         shell: bash
