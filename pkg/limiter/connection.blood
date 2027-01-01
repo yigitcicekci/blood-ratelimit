@@ -1,0 +1,14 @@
+namespace blood_ratelimit
+
+/// An opt-in verified transport constructor. It accepts either of the upstream
+/// TLS modes that authenticate the chain and host, never a plaintext mode.
+/// The application supplies its trusted TLS layer and explicit CA roots.
+pub fn connect_verified(config: redis.Config, move roots: tls.TrustStore) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    if config.tls is .Disable || roots.len() == 0 {
+        fail .InvalidPolicy
+    }
+    if config.connect_timeout_ms == 0 || config.connect_timeout_ms > 60_000 || config.read_timeout_ms == 0 || config.read_timeout_ms > 60_000 || config.write_timeout_ms == 0 || config.write_timeout_ms > 60_000 {
+        fail .InvalidPolicy
+    }
+    redis.Client.connect_with_roots(config, move roots) catch { _ => fail .Unavailable }
+}

@@ -1,0 +1,81 @@
+name: Native verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: redis
+            version: '7.4.12'
+            url: https://download.redis.io/releases/redis-7.4.12.tar.gz
+            sha: 56588ee1648539556f2b6cf4e873e3734afbbe40fa952fec2fcd6b6d7dae2924
+          - backend: valkey
+            version: '8.1.13'
+            url: https://github.com/valkey-io/valkey/archive/refs/tags/8.1.13.tar.gz
+            sha: a7209703940c745f2b687c41d6f0b902e07037da2ba32093e9c5f29fa1fb9ccc
+    env:
+      BLOOD_NO_VERDICT_CACHE: '1'
+      BACKEND: ${{ matrix.backend }}
+      BACKEND_VERSION: ${{ matrix.version }}
+      BACKEND_URL: ${{ matrix.url }}
+      BACKEND_SHA: ${{ matrix.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified Blood toolchain
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/blood"
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o "$RUNNER_TEMP/blood.tar.gz"
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/blood/blood" --version
+          clang --version
+      - name: Build verified TLS-enabled datastore
+        shell: bash
+        run: |
+          curl --fail --show-error --silent --location --retry 2 --max-time 120 "$BACKEND_URL" -o "$RUNNER_TEMP/backend.tar.gz"
+          echo "$BACKEND_SHA  $RUNNER_TEMP/backend.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/backend"
+          tar -xzf "$RUNNER_TEMP/backend.tar.gz" -C "$RUNNER_TEMP/backend" --strip-components=1
+          make -C "$RUNNER_TEMP/backend" -j2 MALLOC=libc OPT=-O2 BUILD_TLS=yes "$BACKEND-server" "$BACKEND-cli" > "$RUNNER_TEMP/datastore-build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/datastore-build.log"; exit 1; }
+          echo "REDIS_SERVER=$RUNNER_TEMP/backend/src/$BACKEND-server" >> "$GITHUB_ENV"
+          echo "REDIS_CLI=$RUNNER_TEMP/backend/src/$BACKEND-cli" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/backend/src/$BACKEND-server" --version
+      - name: Resolve locked dependencies and check source
+        shell: bash
+        run: |
+          blood pkg fetch
+          blood check --frozen
+          blood lint --frozen
+          git diff --exit-code -- package.lock
+      - name: Build native test entrypoints
+        shell: bash
+        run: |
+          mkdir -p build
+          blood build load_probe.main --release -o build/load-probe --frozen
+          blood build http_demo.main --release -o build/http-demo --frozen
+          # Fetch the upstream hash-pinned native AWS-LC archive on first build.
+          blood build tls_probe.main --release -o build/tls-probe
+          git diff --exit-code -- package.lock
+          blood build tls_probe.main --release -o build/tls-probe --frozen
+      - name: Run real database, multiprocess and TLS tests
+        shell: bash
+        run: bash scripts/verify-integration.sh

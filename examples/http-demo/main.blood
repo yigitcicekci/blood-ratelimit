@@ -1,0 +1,44 @@
+namespace http_demo
+
+/// Local demonstration only. A production application supplies an authenticated,
+/// opaque identity, a connection pool, and verified TLS configuration.
+priv layer DemoApp: http.App needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 0)?
+        b.add(.Get, "/limited", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() == 0 { return http.Response.ok("healthy") }
+        let url = std.sys.Env.var("BLOOD_RATELIMIT_REDIS_URL") ?? "redis://127.0.0.1:16379/0"
+        let parsed = try redis.Config.from_url(url)
+        let .Ok(config) = parsed else { return unavailable() }
+        config.connect_timeout_ms = 1000
+        config.read_timeout_ms = 1000
+        config.write_timeout_ms = 1000
+        let connection = try redis.Client.connect(config)
+        let .Ok(c) = connection else { return unavailable() }
+        defer c.close()
+        let scope = std.sys.Env.var("BLOOD_DEMO_SCOPE") ?? "http-demo"
+        let result = try blood_ratelimit.consume_weighted(mut c, scope, "demo", 1, 60_000, 1)
+        if blood_ratelimit_http.rejection(result) is .Some(response) { return response }
+        let .Ok(decision) = result else { return unavailable() }
+        blood_ratelimit_http.with_quota(http.Response.ok("protected handler ran"), decision)
+    }
+}
+
+priv fn unavailable() -> http.Response {
+    http.Response.error_json(503, "RATE_LIMIT_UNAVAILABLE", "Request budget unavailable").with_header("Cache-Control", "no-store")
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, tls.Disabled, DemoApp } {
+        let args = std.os.args()
+        if args.len() != 1 { return 2 }
+        let port = std.num.parse_u64(args[0])?
+        if port < 1024 || port > 65535 { return 2 }
+        http.serve(port.to_u16())?
+        0
+    }
+}

@@ -1,7 +1,8 @@
 Workspace {
-    members: ["pkg/limiter", "examples/load-probe"]
+    members: ["pkg/limiter", "pkg/http_adapter", "examples/load-probe", "examples/tls-probe", "examples/http-demo"]
     toolchain: "0.0.30"
     grants: [
         Grant { via: ["redis", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
     ]
 }
