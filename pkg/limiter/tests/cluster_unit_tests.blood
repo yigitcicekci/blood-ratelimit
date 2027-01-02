@@ -1,0 +1,40 @@
+namespace blood_ratelimit
+
+test "cluster slot uses Redis CRC16 XMODEM and exact first brace semantics" {
+    assert redis_key_slot("123456789") == 12739
+    assert redis_key_slot("foo") == 12182
+    assert redis_key_slot("bar") == 5061
+    assert redis_key_slot("{user1000}.following") == 3443
+    assert redis_key_slot("{user1000}.followers") == 3443
+    assert redis_key_slot("foo{}{bar}") == 8363
+    assert redis_key_slot("foo{bar}{zap}") == 5061
+    assert redis_key_slot("foo{{bar}}zap") == 4015
+    assert redis_key_slot("foo{bar") == 15278
+    assert redis_key_slot("a}b{tag}") == 8338
+    assert redis_key_slot("book:{müra}:x") == 2556
+    assert redis_key_slot("foo{🦀}x") == 11541
+}
+
+test "cluster slots use exact legacy and dynamic keys and reject cross-slot duplicates" {
+    let fixed = Budget { scope: "{tenant}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 }
+    let rate = Budget { scope: "{tenant}:api", identity: "actor", policy: .Rate(RatePolicy { tokens: 1, period_ms: 60_000, burst: 10 }), weight: 1 }
+    let sliding = Budget { scope: "{tenant}:api", identity: "actor", policy: .Sliding(SlidingPolicy { limit: 10, window_ms: 60_000 }), weight: 1 }
+    assert cluster_slot(fixed)? == 14419
+    assert cluster_slot(rate)? == 14419
+    assert cluster_slot(sliding)? == 14419
+    assert cluster_slot_all([fixed, rate, sliding])? == 14419
+    assert cluster_slot_dynamic("{tenant}:api", "policy", "actor")? == 14419
+    assert (try cluster_slot_dynamic("tenant", "api", "actor")) == .Err(Error.InvalidPolicy)
+    let mixed = [
+        Budget { scope: "{foo}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 },
+        Budget { scope: "{bar}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 },
+    ]
+    assert (try cluster_slot_all(mixed)) == .Err(Error.InvalidPolicy)
+    let duplicates = [
+        Budget { scope: "{tenant}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 },
+        Budget { scope: "{tenant}:api", identity: "actor", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 2 },
+    ]
+    assert (try cluster_slot_all(duplicates)) == .Err(Error.InvalidPolicy)
+    assert (try cluster_slot_all([])) == .Err(Error.InvalidPolicy)
+    assert (try cluster_slot(Budget { scope: "{tenant}:api", identity: "", policy: .Fixed(FixedPolicy { limit: 10, window_ms: 60_000 }), weight: 1 })) == .Err(Error.InvalidIdentity)
+}

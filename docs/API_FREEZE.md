@@ -75,7 +75,7 @@ The exact-revision [standalone consumer smoke](../scripts/consumer-smoke.sh)
 checks package resolution, public types, Copy conformance, dependency
 capability grants and representative public operations outside this workspace.
 It is complementary to the signature gate and must remain green. Native
-integration and the [rolling-upgrade fixture](../scripts/upgrade-compat.py)
+integration and the [rolling-upgrade fixture](../tests/integration/upgrade-compat.py)
 check real quota state and compatibility with the previously reviewed immutable
 v0.7 client on disposable Redis/Valkey fixtures. The
 [public API and storage contract](API_CONTRACT.md) describes protected

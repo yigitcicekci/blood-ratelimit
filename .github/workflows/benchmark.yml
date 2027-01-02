@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/benchmark.yml'
       - 'docs/BENCHMARK_VERIFICATION.md'
+      - 'docs/RELEASE.md'
       - 'examples/load-probe/benchmark.blood'
       - 'examples/load-probe/gcra_benchmark.blood'
       - 'scripts/benchmark-capacity.py'

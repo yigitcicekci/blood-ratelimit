@@ -1,0 +1,15 @@
+namespace blood_ratelimit
+
+test "exact sliding key family is independently scoped and bounded" {
+    let policy = ExactSlidingPolicy { limit: 1024, window_ms: 86_400_000 }
+    assert exact_sliding_key("a:b", "actor", policy, 1)? == "blood-rl:v5:exact-sliding:3:a:b:1024:86400000:actor"
+    assert exact_sliding_key("a:b", "actor", policy, 1)? == exact_sliding_key("a:b", "actor", policy, 1024)?
+    assert exact_sliding_key("a", "b:actor", policy, 1)? != exact_sliding_key("a:b", "actor", policy, 1)?
+    assert exact_sliding_key("a", "actor", policy, 1)? != exact_sliding_key("a", "actor", ExactSlidingPolicy { limit: 1023, window_ms: 86_400_000 }, 1)?
+    assert (try exact_sliding_key("a", "actor", policy, 0)) == .Err(Error.InvalidPolicy)
+    assert (try exact_sliding_key("a", "actor", policy, 1025)) == .Err(Error.InvalidPolicy)
+    assert (try exact_sliding_key("a", "actor", ExactSlidingPolicy { limit: 1025, window_ms: 1000 }, 1)) == .Err(Error.InvalidPolicy)
+    assert (try exact_sliding_key("a", "actor", ExactSlidingPolicy { limit: 1, window_ms: 86_400_001 }, 1)) == .Err(Error.InvalidPolicy)
+    assert (try exact_sliding_key("", "actor", policy, 1)) == .Err(Error.InvalidIdentity)
+    assert cluster_slot_exact_sliding("{tenant}:api", "actor", policy)? == 14419
+}

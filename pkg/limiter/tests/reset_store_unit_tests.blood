@@ -1,0 +1,8 @@
+namespace blood_ratelimit
+
+test "administrative reset only accepts exact DEL reply counts" {
+    assert decode_reset_count(0)? == .Missing
+    assert decode_reset_count(1)? == .Deleted
+    assert (try decode_reset_count(-1)) == .Err(Error.InvalidState)
+    assert (try decode_reset_count(2)) == .Err(Error.InvalidState)
+}

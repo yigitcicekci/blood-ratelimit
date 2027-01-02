@@ -4,7 +4,7 @@ Both `blood_ratelimit` and `blood_ratelimit_http` are source packages delivered 
 
 ## Status and compatibility
 
-All 0.x versions are experimental. The public API and v1–v7 Redis key families are intended to remain compatible across the reviewed upgrade paths, but a 0.x release is not a 1.0 compatibility promise. Any incompatible change must be explicit in the changelog and documented with an upgrade and rollback plan; do not silently reinterpret or clear existing quota data.
+All 0.x versions and 1.0.0 release candidates are experimental. The public API and v1–v7 Redis key families are intended to remain compatible across the reviewed upgrade paths, but a 0.x release or 1.0.0 release candidate is not a stable 1.0 compatibility promise. Any incompatible change must be explicit in the changelog and documented with an upgrade and rollback plan; do not silently reinterpret or clear existing quota data.
 
 Blood 0.0.30 is itself pre-alpha, makes no backwards-compatibility promise before its own 1.0, and documents that its cryptography/TLS implementation and bindings are unaudited. Pin the exact toolchain; an upgrade to a newer Blood release requires fresh evidence. Our documented TLS constructor and fixture do not change those upstream constraints. See [upstream release](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and [security policy](https://github.com/anomalyco/blood/security).
 
@@ -91,7 +91,7 @@ Before creating an annotated version tag:
    and run the affected required, extended, short and endurance checks on the
    actual intended publication tree before considering publication.
 4. Review the final commit's diff, lockfile, CI logs, and [verification notes](VERIFICATION.md). Record the exact commit SHA, supported toolchain/datastore versions, real validation results, limitations, and any compatibility notes in release notes. Do not claim an unexecuted test passed.
-5. Only after separate maintainer approval, create the exact `vX.Y.Z` tag at that reviewed commit and publish its GitHub release. Mark 0.x releases experimental/pre-release rather than production-ready. If repository release immutability is available, enable it before publication; protect release tags and never move/delete/reuse a published tag. Do not rewrite a published package to fix a bug: publish a new version.
+5. Only after separate maintainer approval, create the exact version tag (including any prerelease suffix, such as `v1.0.0-rc.1`) at that reviewed commit and publish its GitHub release. Mark 0.x releases and release candidates experimental/pre-release rather than production-ready. If repository release immutability is available, enable it before publication; protect release tags and never move/delete/reuse a published tag. Do not rewrite a published package to fix a bug: publish a new version.
 6. Verify both installs with the published tag from a clean consumer and inspect their resolved commit. Verify once more from the full immutable commit SHA, including the adapter's implicit same-revision core. Neither installation is successful if it resolves a different commit or fails native tests. Follow [INSTALL](INSTALL.md); `scripts/consumer-smoke.sh` exercises source-package installation at a full SHA.
 
 ### Repository governance
@@ -117,9 +117,9 @@ and [SECURITY](../SECURITY.md).
 
 ## Stable 1.0 gate
 
-The current **0.9.0 experimental candidate** targets a release-contract
-freeze and independent source verification. A green release-contract PR is
-not a stable 1.0 declaration and does not itself publish even a 0.x release.
+The current **1.0.0-rc.1 experimental release candidate** targets a
+release-contract freeze and independent source verification. A green candidate
+PR is not a stable 1.0 declaration and does not itself publish a prerelease.
 
 A 1.0.0 release is not just a version increment. Freeze the public API and stored-state contract; document supported tools/datastores/topologies and exclusions; exercise forward and rollback compatibility against real data; complete failure, resource and longer representative load checks; obtain real independent integration feedback and security review. Preserving a conservative fail-closed policy is more important than parity with other libraries.
 
@@ -130,4 +130,4 @@ review of the cryptography/TLS bounds relevant to the supported deployment.
 No such upstream stability, TLS audit or external consumer feedback is claimed
 here. The final upstream gate is a sufficiently stable and reviewed Blood dependency/transport contract. We cannot assure its release timeline or certify its cryptography. Do not declare production stability or create a 1.0.0 release solely because the source builds and local CI passes. Use [the roadmap](ROADMAP.md) to track the remaining work.
 
-Before 1.0 there is no LTS or security backport commitment. The maintainer prioritizes the latest reviewed 0.x candidate/release; report issues against the exact commit and environment. See [the security policy](../SECURITY.md).
+Before 1.0 there is no LTS or security backport commitment. The maintainer prioritizes the latest reviewed experimental candidate/prerelease; report issues against the exact commit and environment. See [the security policy](../SECURITY.md).

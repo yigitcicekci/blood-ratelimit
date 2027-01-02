@@ -1,0 +1,9 @@
+namespace blood_ratelimit
+
+test "dynamic keys preserve tenant policy and actor boundaries" {
+    assert dynamic_policy_key("a:b", "c")? != dynamic_policy_key("a", "b:c")?
+    assert dynamic_counter_key("tenant", "a:b", "c")? != dynamic_counter_key("tenant", "a", "b:c")?
+    assert dynamic_counter_key("tenant-a", "policy", "actor")? != dynamic_counter_key("tenant-b", "policy", "actor")?
+    assert (try dynamic_policy_key("", "policy")).is_err()
+    assert (try dynamic_counter_key("tenant", "policy", "")).is_err()
+}

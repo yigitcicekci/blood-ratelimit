@@ -1,6 +1,6 @@
 # Security policy
 
-This project is experimental (0.x) and depends on the pre-alpha Blood toolchain. See the [release and support policy](docs/RELEASE.md) for the tested versions and limitations. It is not a production security boundary on its own.
+This project is experimental (0.x and release candidates) and depends on the pre-alpha Blood toolchain. See the [release and support policy](docs/RELEASE.md) for the tested versions and limitations. It is not a production security boundary on its own.
 
 ## Reporting a vulnerability
 

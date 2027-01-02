@@ -1,6 +1,6 @@
 # Public API and stored-state contract
 
-This v0.9 candidate extends the v0.8 compatibility baseline with opt-in partial
+The v1.0.0-rc.1 candidate includes the v0.9 development work, extending the v0.8 compatibility baseline with opt-in partial
 continuous admission, v5 exact sliding, v6 guarded fixed and v7 extended
 dynamic rate/approximate-sliding policies. It is not a declaration that
 Blood or this library is production-ready. The compiler and its standard packages are pinned
@@ -211,7 +211,7 @@ than silently swapping static policy configuration.
 
 ## Rolling upgrade and rollback
 
-v0.9 preserves the v0.8/v0.7 v1–v4 data schema, policy semantics, API
+v1.0.0-rc.1 preserves the v0.8/v0.7 v1–v4 data schema, policy semantics, API
 behavior and upstream pins. The opt-in partial continuous operation shares
 the same v2 key and integer debt/TTL representation, so older exact-weight
 clients can continue strict admissions against that same state and do not need

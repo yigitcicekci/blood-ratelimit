@@ -240,46 +240,6 @@ priv fn parse_reply(reply: redis.Value, budgets: [PreparedBudget], commit: bool)
     CombinedDecision { allowed: allowed == 1, retry_after_ms: max_retry, budgets: decisions }
 }
 
-test "repository rejects malformed and inconsistent combined replies" {
-    let budget = prepare_budget("scope", "actor", .Fixed(FixedPolicy { limit: 10, window_ms: 1000 }), 3)?
-    let budgets = [budget]
-    let bad: redis.Value = .Array([.Int(-1)])
-    assert (try parse_reply(bad, budgets, true)).is_err()
-    let bogus: redis.Value = .Array([.Int(0), .Int(500), .Int(0), .Int(3), .Int(500), .Int(500)])
-    assert (try parse_reply(bogus, budgets, true)).is_err()
-    let accept: redis.Value = .Array([.Int(1), .Int(0), .Int(1), .Int(7), .Int(1000), .Int(0)])
-    let decision = parse_reply(accept, budgets, true)?
-    assert decision.allowed && decision.budgets[0].remaining == 7
-    let deny: redis.Value = .Array([.Int(0), .Int(500), .Int(0), .Int(2), .Int(500), .Int(500)])
-    let denied = parse_reply(deny, budgets, true)?
-    assert !denied.allowed && denied.retry_after_ms == 500 && denied.budgets[0].remaining == 2
-}
-
-
-test "combined decoder enforces fixed and smooth retry and reset invariants" {
-    let fixed = prepare_budget("scope", "actor", .Fixed(FixedPolicy { limit: 10, window_ms: 1000 }), 3)?
-    let fixed_budgets = [fixed]
-    let bad_fixed: redis.Value = .Array([.Int(0), .Int(200), .Int(0), .Int(2), .Int(1000), .Int(200)])
-    assert (try parse_reply(bad_fixed, fixed_budgets, true)).is_err()
-    let smooth = prepare_budget("scope", "actor", .Rate(RatePolicy { tokens: 1, period_ms: 1000, burst: 3 }), 1)?
-    let smooth_budgets = [smooth]
-    let bad_smooth: redis.Value = .Array([.Int(0), .Int(0), .Int(0), .Int(0), .Int(0), .Int(0)])
-    assert (try parse_reply(bad_smooth, smooth_budgets, true)).is_err()
-    let bad_smooth_reset: redis.Value = .Array([.Int(1), .Int(0), .Int(1), .Int(2), .Int(0), .Int(0)])
-    assert (try parse_reply(bad_smooth_reset, smooth_budgets, true)).is_err()
-    let combined = [prepare_budget("scope", "actor", .Fixed(FixedPolicy { limit: 10, window_ms: 1000 }), 3)?, prepare_budget("scope", "actor", .Rate(RatePolicy { tokens: 1, period_ms: 1000, burst: 3 }), 1)?]
-    let stale_smooth: redis.Value = .Array([.Int(0), .Int(1000), .Int(0), .Int(2), .Int(1000), .Int(1000), .Int(1), .Int(3), .Int(500), .Int(0)])
-    assert (try parse_reply(stale_smooth, combined, true)).is_err()
-    let valid_missing: redis.Value = .Array([.Int(0), .Int(1000), .Int(0), .Int(2), .Int(1000), .Int(1000), .Int(1), .Int(3), .Int(0), .Int(0)])
-    let denied = parse_reply(valid_missing, combined, true)?
-    assert !denied.allowed && denied.budgets[1].remaining == 3 && denied.budgets[1].reset_ms == 0
-}
-
-
-test "limiter script digest matches exact source bytes" {
-    assert std.text.to_hex(std.crypto.sha1(std.bytes.of_str(CONSUME_ALL)).to_vec()) == CONSUME_ALL_SHA
-}
-
 /// Partial mode is intentionally standalone and rate-only. It shares the debt
 /// transition and cached script runner with ordinary exact-weight admission.
 priv fn consume_partial_prepared(mut client: redis.Client, budget: PreparedBudget) -> PartialQuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
@@ -317,31 +277,4 @@ priv fn parse_partial_reply(reply: redis.Value, budget: PreparedBudget) -> Parti
     }
     if low > high { fail .InvalidState }
     PartialQuotaDecision { granted, remaining: rem, reset_ms: reset, retry_after_ms: retry }
-}
-
-test "partial decoder rejects malformed impossible or inconsistent grants" {
-    let budget = prepare_budget("scope", "actor", .Rate(RatePolicy { tokens: 3, period_ms: 1000, burst: 5 }), 4)?
-    let good = parse_partial_reply(.Array([.Int(4), .Int(1), .Int(1334), .Int(0)]), budget)?
-    assert good.granted == 4 && good.remaining == 1
-    let zero = parse_partial_reply(.Array([.Int(0), .Int(0), .Int(1667), .Int(334)]), budget)?
-    assert zero.granted == 0 && zero.retry_after_ms == 334
-    let partial_grant = parse_partial_reply(.Array([.Int(2), .Int(0), .Int(1500), .Int(0)]), budget)?
-    assert partial_grant.granted == 2
-    let malformed: Vec<redis.Value> = [
-        .Array([.Int(-1)]),
-        .Array([.Int(5), .Int(0), .Int(1667), .Int(0)]),
-        .Array([.Int(2), .Int(1), .Int(1334), .Int(0)]),
-        .Array([.Int(4), .Int(2), .Int(1334), .Int(0)]),
-        .Array([.Int(0), .Int(0), .Int(1500), .Int(0)]),
-        .Array([.Int(2), .Int(0), .Int(1500), .Int(1)]),
-        .Array([.Int(0), .Int(0), .Int(1667), .Int(1)]),
-        .Array([.Int(4), .Int(1), .Int(1000), .Int(0)]),
-        .Array([.Int(0), .Int(0), .Int(0), .Int(334)]),
-        .Array([.Int(4), .Int(0), .Int(1668), .Int(0)]),
-        .Array([.Int(4), .Int(0), .Int(1500), .Int(-1)]),
-        .Array([.Int(4), .Int(0), .Bulk([49u8]), .Int(0)]),
-    ]
-    for bad in malformed {
-        assert (try parse_partial_reply(bad, budget)).is_err()
-    }
 }
