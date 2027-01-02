@@ -51,6 +51,65 @@ These are local development results, **not the final integrated PR's GitHub CI e
 
 These measurements do not establish production capacity, language/library superiority, or behavior under denials or faults. Actual exact-revision CI reports must be retained separately; all raw CPU/RAM/latency/command counts are emitted in each report.
 
+## Historical exact-head short CI evidence
+
+[PR #14 head `810e16588b9ca6d582ff330a88b358f3d2002c7d`](https://github.com/yigitcicekci/blood-ratelimit/pull/14)
+passed [native CI](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53210910211)
+and [short CI](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53210910189).
+The Blood/Go GCRA matched pair admitted 186,063 / 214,598 operations on
+[Redis](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53210910189/job/164779287833)
+and 70,404 / 63,909 on
+[Valkey](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53210910189/job/164779288018):
+534,974 total admitted, zero denied/evicted, zero observed TAT error, all
+100 states and identities checked per run. These results predate Rust integration.
+
+[PR #15 head `c8216a8214e813d5468da04e26f35752c19d188e`](https://github.com/yigitcicekci/blood-ratelimit/pull/15)
+passed both [short CI jobs](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53211583529).
+The eight actual measured GCRA JSON reports are in the
+[Redis 7.4.12 job](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53211583529/job/164781425432)
+and
+[Valkey 8.1.13 job](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53211583529/job/164781425721).
+Both log the exact checked-out head above. In all eight timed runs: all four
+workers completed three seconds each; no cap exhaustion; 100/100 identities
+charged and state keys independently verified with valid exact-oracle expiry
+deadlines; zero observed TAT error, denials or evictions. The total measured
+admissions were **675,695** (seed operations not counted). Warm script
+commands were exactly one EVALSHA per attempt and zero EVAL or SCRIPT LOAD.
+Observed connection deltas were four for Blood, Go and Rust persistent and
+admissions + four for the published Rust library (one connection per
+invocation plus the worker ownership checks).
+
+| Datastore | Probe | Admitted | Req/s | p50 ms | p95 ms | p99 ms | Worker CPU s | Worker RSS MiB | Connections |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Redis 7.4.12 | Blood | 69,375 | 23,092 | 0.176 | 0.231 | 0.286 | 1.52 | 9.25 | 4 |
+| Redis 7.4.12 | Go library | 67,127 | 22,311 | 0.174 | 0.223 | 0.252 | 4.57 | 42.75 | 4 |
+| Redis 7.4.12 | Rust library | 29,613 | 9,857 | 0.398 | 0.552 | 0.593 | 3.49 | 12.04 | 29,617 |
+| Redis 7.4.12 | Rust persistent | 100,468 | 33,422 | 0.121 | 0.161 | 0.187 | 2.47 | 12.28 | 4 |
+| Valkey 8.1.13 | Blood | 112,418 | 37,418 | 0.110 | 0.143 | 0.158 | 1.49 | 9.79 | 4 |
+| Valkey 8.1.13 | Go library | 112,043 | 37,255 | 0.104 | 0.145 | 0.208 | 4.48 | 42.98 | 4 |
+| Valkey 8.1.13 | Rust library | 39,724 | 13,226 | 0.294 | 0.409 | 0.446 | 3.25 | 12.62 | 39,728 |
+| Valkey 8.1.13 | Rust persistent | 144,927 | 48,212 | 0.080 | 0.112 | 0.127 | 2.07 | 12.88 | 4 |
+
+Values are rounded from the actual reports: req/s includes the timed
+workload wall interval (worker launch/collection included); latency
+percentiles are sampled per-call (stride six for these runs); worker CPU is
+user + system seconds summed across all workers (not CPU percentage);
+RSS is the peak of simultaneous sampled worker RSS sums at the fixture's
+sampling interval, not allocated memory or exact peak; connections are the
+observed datastore counter delta for the timed phase. Raw reports also record
+datastore CPU, resident/allocated memory, script statistics and exact-state
+audit. The different datastores had separate hosted runners; compare only
+within matched scenarios and never infer a programming language ranking.
+These are single short CI measurements per mode, not a controlled aggregate
+or a production SLA. The deliberately minimal Rust persistent reference does
+not implement the library's complete admission/deployment contract; the
+published Rust library times its actual per-call connection lifecycle.
+
+The #14 and #15 runs are historical exact-head evidence only.
+A later release-contract candidate requires its own reviewed-tree short,
+extended and endurance evidence, rather than carrying forward these
+successful counts as final release results.
+
 ## One-hour profile
 
 Each datastore gets a separate job, with only one long workload on that runner: 10,000 identities × 16 budgets (160,000 real resident keys), mixed accepted/denied traffic, 4 native workers, 3 cold-script trials and a full 3,600 seconds per worker. The verifier additionally requires that **all workers actually completed at least 3,600 seconds**, not merely requested the duration or hit a maximum-attempt cap, with zero workers reaching the explicit 50-million-attempt cap per worker (a sampling bound, not evidence of throughput), both accepted and denied outcomes, exact counter/expiry verification across every resident budget, and all 10,000 identities touched. CI timeout is 90 minutes including native setup/build, timed workload and oracle checks. A cancelled, early-stopped, partial or failed run is not long-duration evidence.

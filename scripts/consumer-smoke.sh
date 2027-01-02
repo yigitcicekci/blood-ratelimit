@@ -25,6 +25,36 @@ MANIFEST
 cat > "$tmp/core/lib.blood" <<'BLOOD'
 namespace core_consumer
 
+// Public Copy is a source compatibility promise. The compiler checks the
+// aggregate at frozen check even though it is not instantiated in the test.
+@derive(Copy)
+priv struct FrozenCopyContract {
+    priv decision: blood_ratelimit.Decision,
+    priv quota: blood_ratelimit.QuotaDecision,
+    priv rate: blood_ratelimit.RatePolicy,
+    priv error_kind: blood_ratelimit.Error,
+    priv fixed: blood_ratelimit.FixedPolicy,
+    priv sliding: blood_ratelimit.SlidingPolicy,
+    priv budget_policy: blood_ratelimit.BudgetPolicy,
+    priv budget_decision: blood_ratelimit.BudgetDecision,
+    priv dynamic_policy: blood_ratelimit.DynamicPolicy,
+    priv policy_update: blood_ratelimit.PolicyUpdate,
+    priv dynamic_decision: blood_ratelimit.DynamicDecision,
+    priv dynamic_inspection: blood_ratelimit.DynamicInspection,
+    priv dynamic_reset: blood_ratelimit.DynamicReset,
+    priv exact: blood_ratelimit.ExactSlidingPolicy,
+    priv guarded_state: blood_ratelimit.GuardedState,
+    priv guarded_decision: blood_ratelimit.GuardedDecision,
+    priv guarded_inspection: blood_ratelimit.GuardedInspection,
+    priv partial: blood_ratelimit.PartialQuotaDecision,
+    priv extended: blood_ratelimit.ExtendedPolicy,
+    priv dynamic_extended: blood_ratelimit.DynamicExtendedPolicy,
+    priv extended_update: blood_ratelimit.ExtendedPolicyUpdate,
+    priv metric_outcome: blood_ratelimit.MetricOutcome,
+    priv metrics: blood_ratelimit.Metrics,
+    priv reset: blood_ratelimit.ResetOutcome,
+}
+
 test "import remote core policy and public decision" {
     let policy = blood_ratelimit.RatePolicy { tokens: 10, period_ms: 1000, burst: 20 }
     let result = blood_ratelimit.QuotaDecision { allowed: true, remaining: 19, reset_ms: 100, retry_after_ms: 0 }

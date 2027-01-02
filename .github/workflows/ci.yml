@@ -75,6 +75,7 @@ jobs:
           blood pkg fetch
           blood check --frozen
           blood lint --frozen
+          python3 scripts/check-public-api.py
           git diff --exit-code -- package.lock
       - name: Build native test entrypoints
         shell: bash

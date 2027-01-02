@@ -21,6 +21,56 @@ Before the tag exists, replace `@v0.9.0` with `@<reviewed-40-character-commit-SH
 
 For ready-to-use manifest examples and grant details, see [installation](docs/INSTALL.md). For the supported/tested toolchain and publication gates, see [release and support policy](docs/RELEASE.md). The first-party TLS provider is chosen by the application's root, and native AWS-LC requires explicit FFI authorization.
 
+## Quickstart: choose and enforce one policy
+
+1. Install the core at a reviewed **full commit SHA** (and the optional HTTP
+   package at the same revision). Use the manifest/capabilities in
+   [INSTALL.md](docs/INSTALL.md); run `blood pkg lock`, `blood pkg fetch`
+   and `blood check --frozen`. Do not depend on a moving branch.
+2. Use one authoritative Redis or Valkey datastore for the protected budget.
+   For a first local run, use the repository-owned disposable fixtures below;
+   do not start this experimental demo on an Internet-facing service.
+   For a deployment evaluation, use isolated, capacity-monitored
+   `maxmemory-policy noeviction` storage, authenticated verified TLS, and bounded
+   timeouts. Configure persistence and a recovery plan independently.
+3. Authenticate the caller, determine the tenant, route/action and request
+   cost from application-owned configuration, and derive a bounded opaque
+   identity. For login or other pre-authentication traffic, derive the
+   identity from a trusted normalized input and bound the number of identities;
+   do not accept an arbitrary header, raw email/IP, credential or client-chosen
+   policy. See [operations](docs/OPERATIONS.md).
+4. Acquire an exclusive healthy client against the trusted primary and call
+   **one** appropriate admission API. Run the protected work only on confirmed
+   admission (or the confirmed number of granted units). Normal denial and
+   any typed failure stop the action. A read-only peek is never authorization.
+5. Observe aggregate admission/denial/error rates, memory, evictions, latency
+   and unavailable responses. Discard uncertain connections and reconnect for
+   a later independent request only; do not retry an ambiguous current charge.
+
+### Which policy should I choose?
+
+The following are **illustrative application policies**, not tested customer
+deployments or recommendations for production security limits.
+
+| Usage scenario | API | Example policy and caveat |
+| --- | --- | --- |
+| Login attempts or a simple API request cap | `consume_weighted` | 10 per 60s from the first admitted request; abrupt window boundaries |
+| Search, upload, or costly API calls | `consume_rate` | Replenish 10 units/sec, burst 20; server-observed cost can be 4 units rather than one request |
+| Bulk work when a subset is useful | `consume_rate_at_most` | Request 7 units, execute only confirmed whole-token grant; standalone continuous |
+| High-cardinality request monitoring with a smoothed quota | `consume_sliding` | Estimate 60 per 60s from two buckets; **not exact** trailing-window admission |
+| Small budget that must count a trailing window exactly | `consume_exact_sliding` | 50 weighted units in the last 60s; separate v5 log, bounded to 1,024 units, standalone |
+| Account + tenant budgets for a SaaS API | `consume_all` | A request must fit both; 1–16 distinct supported static budgets, same-slot if Cluster |
+| Per-plan central quota changes | `configure_dynamic`, `consume_dynamic` | Change fixed limit using revision CAS, keep existing window/count |
+| Change burst or approximate rolling capacity live | `configure_dynamic_extended`, `consume_dynamic_extended` | Preserve actor debt/buckets; replenishment rate/window and algorithm kind immutable |
+| Abuse-control operator action | `consume_guarded`, `penalize_guarded`, `block_guarded` | Fixed quota plus a separately expiring, non-shortening block; standalone, trusted operator only |
+
+Choose the simplest policy that meets the application's actual semantics.
+Fixed windows, continuous rate and approximate sliding may be mixed in
+`consume_all`; dynamic, guarded, exact sliding and partial grants cannot be
+combined by calling several individual mutating APIs and calling that atomic.
+The library does not provide login authentication, authorization, duplicate
+request detection, durable job processing, a WAF or a service-level SLA.
+
 ## API
 
 ```blood
@@ -41,6 +91,11 @@ The strict weighted and continuous admission APIs return `QuotaDecision { allowe
 
 ### Atomic partial continuous grants (opt-in)
 
+For an independent batch of seven homogeneous items, a grant of three
+authorizes only three items. The remaining four are not authorized by this
+call; they must not run silently. If the operation cannot be split (e.g.
+a single expensive action), use strict weighted admission instead.
+
 ```blood
 let policy = blood_ratelimit.RatePolicy { tokens: 1, period_ms: 1000, burst: 10 }
 let decision = blood_ratelimit.consume_rate_at_most(mut client, "requests", opaque_actor, policy, 7)?
@@ -51,6 +106,9 @@ The standalone `consume_rate_at_most` atomically grants as many available whole 
 
 ### Sliding Window Counter
 
+For a request-heavy service where bounded memory per identity matters and
+approximate trailing-window admission is acceptable:
+
 ```blood
 let sliding = blood_ratelimit.SlidingPolicy { limit: 60, window_ms: 60_000 }
 let decision = blood_ratelimit.consume_sliding(mut client, "requests", opaque_actor, sliding, 1)?
@@ -59,6 +117,10 @@ let decision = blood_ratelimit.consume_sliding(mut client, "requests", opaque_ac
 The counter estimates the trailing-window usage from the current and previous epoch-aligned buckets: `current + previous * (1 - elapsed_fraction)`. The estimate is calculated with bounded integer token-millisecond arithmetic, not floating-point rounded quota state. This is an approximate sliding window, not an exact per-event log; when previous-window traffic clusters near its end, the actual trailing-window count can approach twice the configured limit. For a strict rolling cap on a small budget, use the separate bounded exact log below. No per-request timestamp list is stored. Policy limit is at most 1,000,000, window at most 43,200,000 ms (12 hours), and storage TTL at most two windows (24 hours). It has its own v3 storage keys; existing fixed-window and rate keys remain compatible.
 
 ### Bounded Exact Sliding Window Log (opt-in)
+
+For a small strict trailing-window quota such as a costly operation, charge
+the trusted cost of three whole units and inspect the current snapshot if
+needed. Inspection does not reserve another three units.
 
 ```blood
 let exact = blood_ratelimit.ExactSlidingPolicy { limit: 50, window_ms: 60_000 }
@@ -101,6 +163,11 @@ let budgets = [
 let combined = blood_ratelimit.consume_all(mut client, budgets)?
 ```
 
+For a multi-tenant API, derive `opaque_actor` from both the authenticated
+tenant and account, and `opaque_tenant` from the authorized tenant itself.
+These examples concern independent scopes on one datastore; if two tenants
+can share the same identity string, include the tenant in the trusted scope
+or identity derivation to prevent accidentally sharing a budget.
 Supply trusted policies and tenant-scoped identities from your authorization layer. The function accepts 1–16 distinct full storage keys, including a mixture of fixed, continuous, and sliding policies. It uses the existing single-budget key layout and one atomic script execution to check every budget before charging any. A normal denial charges none; a malformed state or predictable write ACL denial is rejected before any write. The result is a `CombinedDecision`: `allowed` is the overall outcome, `retry_after_ms` is the maximum of ineligible budgets' retry delays (snapshot advice, not a guarantee under concurrent requests), and `budgets` describes each budget in input order. Per-budget `eligible` means that budget could accept the requested weight; it does **not** mean a debit occurred when the overall request was denied. Remaining/reset represent actual state, not hypothetical charges.
 
 Multi-key admission uses `redis.acl_check_cmd` (Redis 7.0+); this release is tested on standalone Redis 7.4.12 and Valkey 8.1.13. This is atomic with respect to competing admissions on a standalone datastore or an explicitly routed same-slot Cluster primary. Redis Lua scripts do not roll back prior writes on unexpected execution errors. A runtime error, lost response or server failure must be treated as unavailable, not automatically replayed. Partial charging is possible if the server encounters an unexpected write failure; use a dedicated, sufficiently provisioned noeviction datastore and preserve the fail-closed model. Automatic Cluster routing, cross-slot requests, multi-primary, failover durability and exactly-once semantics are not supported. See [topology helpers](docs/TOPOLOGY.md). Individual and combined calls share the same quotas.
@@ -120,13 +187,76 @@ The library executes the fixed internal Lua script by SHA-1 address using `EVALS
 
 If upgrading an ACL-restricted client from earlier code, grant both `EVALSHA` and `EVAL`, and the needed key permissions and script commands (`GET`, `PTTL`, `TIME`, `INCRBY`, `SET`). For a read-only inspection client use `EVALSHA_RO`, `EVAL_RO`, `GET`, `PTTL`, `TIME` and read-only key permissions, not mutation permissions. Do not grant script-loading/admin access merely to use this library. Failure to grant EVALSHA is intentionally not bypassed with EVAL. Redis 7+ supports the read-only scripting commands; standalone Redis 7.4.12 and Valkey 8.1.13 are tested.
 
+For a deployment evaluation, configure dedicated datastore capacity and a
+measured `maxmemory` with headroom, `maxmemory-policy noeviction`, TLS and
+authentication. Separate development, test and live quotas. Start with
+deny-by-default Redis ACLs, then allow only the selected policy's commands and
+exact trusted key patterns. Use separate read-only inspection and
+operator/control-plane credentials; ordinary admission must not be able to
+modify persistent dynamic policy records or perform DEL resets. Some policies
+need additional commands (for example exact TTL inspection on guarded keys).
+Follow the precise [dynamic fixed](docs/DYNAMIC.md#state-ownership-and-privileges),
+[extended dynamic](docs/DYNAMIC_EXTENDED.md#storage-acl-and-topology),
+[exact sliding](docs/EXACT_SLIDING.md), and [guarded](docs/GUARDED.md) contracts;
+do not grant `+@all`, wildcard destructive access or untrusted raw Redis
+access. Runtime credentials authorized to write counters can tamper with
+those same counters; ACLs alone are not an untrusted-client security boundary.
+
+
 ### TLS and bounded timeouts
 
 `connect_verified(config, move roots)` refuses plaintext mode, empty CA trust stores, and zero or >60-second connect/read/write timeouts. These are individual I/O deadline settings, not an end-to-end wall-clock bound: DNS resolution and caller-supplied services have their own behavior. Use the upstream AWS-LC backend explicitly at the application's root. See [TLS probe](examples/tls-probe) and the upstream TLS documentation; Blood's wrapper is pre-alpha and not independently audited. The library does not ship custom cryptography, modify system trust stores or permit insecure fallbacks.
 
+A real connection setup excerpt (full provider and capability wiring is in
+[the compiled TLS example](examples/tls-probe/main.blood)). The caller supplies
+the trusted TLS-enabled endpoint URL and CA bundle path from secure
+configuration, not request data:
+
+```blood
+let config = redis.Config.from_url(redis_url)?
+config.connect_timeout_ms = 1000
+config.read_timeout_ms = 1000
+config.write_timeout_ms = 1000
+let roots = tls.TrustStore.from_pem(std.sys.Fs.read(ca_bundle_path)?)?
+let client = blood_ratelimit.connect_verified(config, move roots)?
+defer client.close()
+let decision = blood_ratelimit.consume_weighted(mut client, trusted_scope, opaque_actor, 10, 60_000, 1)?
+```
+
+This excerpt shows one connection lifecycle. Under concurrency, use one
+exclusive client or lease per in-flight request from a bounded caller-owned
+pool; the library does not provide a pool, automatic reconnect or automatic
+redirect routing. Never log the endpoint credentials or retry the current
+mutation after a timeout. See [recovery](docs/RECOVERY.md).
+
+
 ### Optional HTTP adapter
 
-`blood_ratelimit_http.rejection(try consume_weighted(...))` returns an optional early HTTP response: 429 with Retry-After and relative quota headers, or generic 503 on failure. Only `.None` permits the protected handler. `with_quota` attaches safe informational headers and `Cache-Control: no-store`; it does not authenticate requests or choose user IDs. `rejection_combined(try consume_all(...))` uses the overall retry delay for 429 or generic 503; it deliberately omits misleading aggregate remaining/reset headers. The runnable [loopback HTTP example](examples/http-demo) uses a configured demo identity, not untrusted request headers, and is not a production server.
+An HTTP handler should preserve the typed result rather than propagate quota
+errors into a generic success path. This excerpt uses the already authenticated
+actor and a trusted client:
+
+```blood
+let result = try blood_ratelimit.consume_weighted(mut client, trusted_scope, opaque_actor, 10, 60_000, 1)
+if blood_ratelimit_http.rejection(result) is .Some(response) { return response }
+let .Ok(decision) = result else {
+    return http.Response.error_json(503, "RATE_LIMIT_UNAVAILABLE", "Request budget unavailable").with_header("Cache-Control", "no-store")
+}
+// Only here may the application execute its protected business operation.
+blood_ratelimit_http.with_quota(http.Response.ok("protected handler ran"), decision)
+```
+
+| Admission result | HTTP behavior |
+| --- | --- |
+| Confirmed `allowed: true` | No rejection; execute protected handler |
+| Confirmed `allowed: false` | 429 `RATE_LIMITED`; Retry-After rounded up to at least one second |
+| Typed error, unavailable/malformed state, invalid policy or ambiguous write | Generic 503 `RATE_LIMIT_UNAVAILABLE`; no protected action or automatic replay |
+
+`with_quota` attaches safe informational remaining/reset headers and
+`Cache-Control: no-store`; it does not authenticate requests or choose user
+IDs. A caller's own request validation can reject malformed application input
+before calling the limiter. The adapter does not expose raw Redis errors or
+claim a retry delay for an indeterminate admission. `rejection_combined(try consume_all(...))` uses the overall retry delay for 429 or generic 503; it deliberately omits misleading aggregate remaining/reset headers. The runnable [loopback HTTP example](examples/http-demo) uses a configured demo identity, not untrusted request headers, and is not a production server.
 
 Exact sliding admission returns the same strict `QuotaDecision`. For guarded
 and extended dynamic admission, explicitly pass the returned `quota` decision
@@ -138,6 +268,11 @@ all-or-nothing, use strict admission instead. Never translate an ambiguous
 mutation failure into a zero grant or retry.
 
 ### Trusted policy management
+
+Example: a SaaS plan limit of 100 requests per minute changes to 150 without
+giving users a fresh counter. Initial creation and updates happen in a
+separately authenticated, authorized control plane. Revision 0 means
+create-only; review conflicts and reconcile any uncertain write.
 
 The optional [dynamic fixed-window API](docs/DYNAMIC.md) reads the active centrally stored policy and quota in one operation. Limit changes use a revision-checked administrative update, preserve the same actor counters and cannot silently reset the window. Existing v4 dynamic fixed-window and static APIs remain unchanged. The v4 API is fixed-only and is not accepted by the static combined-budget API.
 
@@ -158,6 +293,11 @@ An explicit [trusted-administrator reset](docs/RESET.md) deletes one exact stati
 
 ### Guarded Fixed Windows (opt-in)
 
+Example: admission attempts use a normal fixed quota. A trusted abuse-control
+service may add saturating penalty points or temporarily block a particular
+actor after its own authorization and business-rule checks; the library
+does not infer abuse or automatically penalize failed requests.
+
 ```blood
 let policy = blood_ratelimit.FixedPolicy { limit: 10, window_ms: 60_000 }
 let decision = blood_ratelimit.consume_guarded(mut runtime_client, trusted_scope, opaque_actor, policy, 1)?
@@ -174,13 +314,39 @@ The standalone v6 guarded quota stores a bounded fixed-window count and independ
 
 The [topology helpers](docs/TOPOLOGY.md) calculate exact Redis hash slots for existing keys, preflight same-slot combined admission/inspection, and discover a Sentinel-reported primary only from a caller-supplied trusted endpoint allowlist. Clients and authenticated TLS configuration remain caller-owned. Redirects fail closed; no automatic reconnect, command replay, cross-slot atomicity or split-brain fencing.
 
+### Upgrade or change a live policy
+
+- Pin the reviewed commit and capture the current key family, policy, TTLs,
+  datastore configuration and recovery objectives before rollout.
+- The static policy parameters form part of the v1/v2/v3/v5/v6 key
+  definitions. Changing a policy/namespace/tag or switching algorithm can
+  introduce a fresh budget. Do not silently reinterpret, delete or reset live
+  state to upgrade. Prefer revisioned dynamic changes only within their
+  documented immutable dimensions.
+- Strict and partial continuous v2 calls share debt and TTL, so the partial
+  API does not need a new storage key. An older binary does not expose the
+  new APIs or understand their separate v5–v7 schemas; rollback of a binary
+  does not merge those states into earlier algorithms.
+- During a planned cutover, use application-owned coordination to prevent
+  two independently charging policy families from authorizing the same action.
+  Wait for the known old quota horizon or reconcile known state according to
+  a reviewed migration plan. If continuity cannot be established, keep the
+  affected protected operation unavailable until explicitly reconciled.
+- Do not automatically recreate missing dynamic policies, open a fresh
+  counter after suspected state loss, replay an uncertain charge or administrator
+  reset, or use Redis expiry as evidence of durability.
+
+See the [stored-state and upgrade contract](docs/API_CONTRACT.md),
+[recovery evidence and limits](docs/RECOVERY.md), and
+[release/support gates](docs/RELEASE.md) for the exact reviewed paths.
+
 ### Optional metrics
 
 See [metrics and redacted diagnostics](docs/METRICS.md). The caller can opt into a bounded, identity-free outcome summary; the limiter itself never logs or emits data.
 
 ## Run local verification
 
-Prerequisites: Blood 0.0.30, supported Clang (19.1.7 tested), Python 3, OpenSSL, curl, and a TLS-enabled Redis or Valkey server/CLI. On Linux:
+Prerequisites: Blood 0.0.30, a supported native Clang (see the [recorded CI environment](docs/RELEASE.md)), Python 3, OpenSSL, curl, and a TLS-enabled Redis or Valkey server/CLI. On Linux:
 
 ```sh
 blood pkg fetch
@@ -201,7 +367,97 @@ python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$
 
 Use the corresponding `valkey-server` and `valkey-cli` paths for Valkey. The harness owns fresh loopback servers, verifies their process IDs, uses ephemeral test certificates, tests native HTTP sockets and stops the disposable server to exercise 503. Do not run the integration suite against live services.
 
-GitHub CI uses pinned compiler/archive checksums and separate real Redis and Valkey jobs. See the [API contract](docs/API_CONTRACT.md), [operation and upgrade guidance](docs/OPERATIONS.md), [persistence, reconnect and recovery evidence](docs/RECOVERY.md), [roadmap](docs/ROADMAP.md), [verification](docs/VERIFICATION.md), [extended native compatibility](docs/EXTENDED_VERIFICATION.md), and [benchmark/endurance verification](docs/BENCHMARK_VERIFICATION.md). Read [CONTRIBUTING](CONTRIBUTING.md) before submitting changes and report security vulnerabilities privately according to [SECURITY](SECURITY.md).
+The owned HTTP fixture runs two native application processes against one
+disposable datastore: first admission 200, second 429 with Retry-After,
+then 503 when the owned datastore stops; health/liveness remains 200.
+This uses synthetic identities and real sockets rather than a remote demo.
+
+GitHub CI verifies the pinned Blood and datastore archives and runs separate
+real Redis and Valkey jobs. The separate extended matrix and endurance
+workflow are release-readiness evidence gates, not promises of every platform
+or deployment.
+
+## Benchmarks and reference comparisons
+
+The [benchmark workload and independent oracle](benchmarks/README.md) and
+[benchmark/endurance verification](docs/BENCHMARK_VERIFICATION.md) describe
+owned loopback, noeviction capacity tests, exact state/expiry checks and
+reproduction commands. The short capacity profile reaches 100,000 logical
+identities × 16 budgets (1.6 million resident keys); the separate one-hour
+profile requires all four workers to actually complete 3,600 seconds and
+visit all 10,000 identities. Configured duration or resident cardinality
+alone is not evidence of completed work.
+
+The optional reference packages are locked, isolated measurement tools, not
+Blood runtime dependencies:
+
+| Reference | Matched scenario |
+| --- | --- |
+| [Node](benchmarks/README.md#optional-matched-node-accepted-path-reference) | Accepted-only fixed window; `rate-limiter-flexible@11.10.0` + `ioredis@6.2.0` |
+| [Go](benchmarks/go-reference/README.md) | Accepted-only GCRA; `redis_rate/v10@v10.0.1` + `go-redis/v9@v9.0.2` |
+| [Rust](benchmarks/rust-reference/README.md) | Accepted-only GCRA; published `redis-rate@0.1.1` and independent fixture-only persistent-connection reference using `redis@0.29.5` |
+
+Each matched profile uses 100 identities, one budget per identity, four
+workers and three seconds per worker, on the same runner with sequential,
+fresh owned datastores. The GCRA policy is one replenished token per second,
+burst 50,000, seeded weight 1,000 and timed weight 1; its independent oracle
+checks all 100 theoretical arrival time/debt states and expiry deadlines.
+Node uses a different fixed-window oracle; do not compare it against GCRA
+timings. Published Rust's per-call connection setup is part of the measured
+API, whereas the independent Rust reference uses one connection per worker.
+No denial-path, fault-handling, multi-budget or security equivalence is claimed.
+
+### Recorded evidence
+
+At [PR #14 exact head `810e16588b9ca6d582ff330a88b358f3d2002c7d`](https://github.com/yigitcicekci/blood-ratelimit/pull/14),
+both [native CI](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53210910211)
+and [short benchmark CI](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53210910189)
+passed. The accepted-only Blood/Go GCRA results below are actual measured
+admission totals, not requests-per-second or a speed ranking:
+
+| Datastore / exact short-job log | Blood admitted | Go admitted |
+| --- | ---: | ---: |
+| [Redis 7.4.12](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53210910189/job/164779287833) | 186,063 | 214,598 |
+| [Valkey 8.1.13](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53210910189/job/164779288018) | 70,404 | 63,909 |
+| Total | 256,467 | 278,507 |
+
+All four timed runs completed their requested duration and verified every
+one of the 100 state keys and charged identities. Combined **534,974**
+admissions, zero denials, zero evictions and zero observed theoretical
+arrival time error. These earlier exact-head results are not final-release
+evidence.
+
+At [PR #15 exact head `c8216a8214e813d5468da04e26f35752c19d188e`](https://github.com/yigitcicekci/blood-ratelimit/pull/15),
+both [short benchmark CI jobs](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53211583529)
+passed all four matched GCRA modes each. The eight real timed reports
+([Redis](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53211583529/job/164781425432),
+[Valkey](https://github.com/yigitcicekci/blood-ratelimit/actions/runs/53211583529/job/164781425721))
+record **675,695 total admissions**, zero denials/evictions or observed TAT
+error, all 100 state/expiry checks and identities per run, actual requested
+duration completed, and exact script/connection counters. The
+[per-mode measured throughput, sampled latency, CPU/RSS and connection table](docs/BENCHMARK_VERIFICATION.md#historical-exact-head-short-ci-evidence)
+links back to the raw reports. These are historical precise-head CI results,
+not evidence for the later release candidate.
+
+Separate [local development evidence](docs/BENCHMARK_VERIFICATION.md#local-development-evidence-not-final-revision-ci)
+records 16 real GCRA trials (Blood, Go and both Rust modes, across two
+datastores and two alternating orders): 299,993 total admissions, zero denial
+or eviction, all 100 states audited in each run and all 16 negative controls
+passed. The local trials and GitHub CI results are separate measurements.
+
+Compare only matching scenarios, actual duration, revision and environment.
+Resident identities are not necessarily timed identities touched, sampled
+latency is not the full distribution, and results are not a production SLA
+or universal language ranking. Full JSON and measured resource/latency
+ranges are in the linked job reports and verification documentation.
+
+## Further documentation
+
+- [Public API and stored-state contract](docs/API_CONTRACT.md), [API freeze and signature gate](docs/API_FREEZE.md).
+- [Operations and upgrade safety](docs/OPERATIONS.md), [persistence, reconnect and recovery](docs/RECOVERY.md).
+- [Verification](docs/VERIFICATION.md), [extended native compatibility](docs/EXTENDED_VERIFICATION.md), [release/support policy](docs/RELEASE.md) and [roadmap](docs/ROADMAP.md). Stable upstream, independent security review, and real-user integration gates remain unresolved.
+- [Contributing](CONTRIBUTING.md), [private security reporting](SECURITY.md).
+
 
 ## License
 

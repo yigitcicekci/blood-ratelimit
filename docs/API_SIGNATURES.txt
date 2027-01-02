@@ -1,0 +1,217 @@
+# Public API freeze: Blood 0.0.30 and bundled blood-dev 0.4.0
+# Intentionally regenerate with: python3 scripts/check-public-api.py --write
+# Official public-definition index (fields, cases and signatures)
+# package blood_ratelimit
+enum blood_ratelimit.BudgetPolicy { Fixed(FixedPolicy), Rate(RatePolicy), Sliding(SlidingPolicy) }
+enum blood_ratelimit.DynamicReset { Applied(bool), Conflict }
+enum blood_ratelimit.Error { InvalidPolicy, InvalidIdentity, Unavailable, InvalidState }
+enum blood_ratelimit.ExtendedPolicy { Rate(RatePolicy), Sliding(SlidingPolicy) }
+enum blood_ratelimit.ExtendedPolicyUpdate { Applied(DynamicExtendedPolicy), Conflict }
+enum blood_ratelimit.MetricOutcome { Allowed, Denied, InvalidPolicy, InvalidIdentity, Unavailable, InvalidState }
+enum blood_ratelimit.PolicyUpdate { Applied(DynamicPolicy), Conflict }
+enum blood_ratelimit.ResetOutcome { Deleted, Missing }
+fn blood_ratelimit.MetricOutcome.from_combined(result: Result<CombinedDecision, Error>) -> MetricOutcome
+fn blood_ratelimit.MetricOutcome.from_decision(result: Result<Decision, Error>) -> MetricOutcome
+fn blood_ratelimit.MetricOutcome.from_error(error: Error) -> MetricOutcome
+fn blood_ratelimit.MetricOutcome.from_quota(result: Result<QuotaDecision, Error>) -> MetricOutcome
+fn blood_ratelimit.MetricOutcome.label(outcome: MetricOutcome) -> str
+fn blood_ratelimit.Metrics.count(metrics: Metrics, outcome: MetricOutcome) -> u64
+fn blood_ratelimit.Metrics.new() -> Metrics
+fn blood_ratelimit.Metrics.record(mut metrics: Metrics, outcome: MetricOutcome)
+fn blood_ratelimit.block_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, duration_ms: u64) -> GuardedState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.cluster_slot(budget: Budget) -> u16 fails { Error }
+fn blood_ratelimit.cluster_slot_all(budgets: [Budget]) -> u16 fails { Error }
+fn blood_ratelimit.cluster_slot_dynamic(scope: str, policy_id: str, identity: str) -> u16 fails { Error }
+fn blood_ratelimit.cluster_slot_dynamic_extended(scope: str, policy_id: str, identity: str) -> u16 fails { Error }
+fn blood_ratelimit.cluster_slot_exact_sliding(scope: str, identity: str, policy: ExactSlidingPolicy) -> u16 fails { Error }
+fn blood_ratelimit.configure_dynamic(mut client: redis.Client, scope: str, policy_id: str, expected_revision: u64, limit: u64, window_ms: u64) -> PolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.configure_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, expected_revision: u64, policy: ExtendedPolicy) -> ExtendedPolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.connect_verified(config: redis.Config, move roots: tls.TrustStore) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+fn blood_ratelimit.consume(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64) -> Decision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_all(mut client: redis.Client, budgets: [Budget]) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_all_cluster(mut client: redis.Client, budgets: [Budget]) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicExtendedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, weight: u64) -> GuardedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_rate(mut client: redis.Client, scope: str, identity: str, policy: RatePolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_rate_at_most(mut client: redis.Client, scope: str, identity: str, policy: RatePolicy, requested: u64) -> PartialQuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_sliding(mut client: redis.Client, scope: str, identity: str, policy: SlidingPolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.consume_weighted(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.discover_sentinel_primary(mut sentinel: redis.Client, master_name: str, trusted_endpoints: [SentinelEndpoint]) -> SentinelEndpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.get_dynamic_extended_policy(mut client: redis.Client, scope: str, policy_id: str) -> DynamicExtendedPolicy needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.get_dynamic_policy(mut client: redis.Client, scope: str, policy_id: str) -> DynamicPolicy needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.observe_primary(mut client: redis.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.peek(mut client: redis.Client, budget: Budget) -> BudgetDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.peek_all(mut client: redis.Client, budgets: [Budget]) -> Inspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.peek_all_cluster(mut client: redis.Client, budgets: [Budget]) -> Inspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.peek_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.peek_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicExtendedInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.peek_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy, weight: u64) -> BudgetDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.peek_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, weight: u64) -> GuardedInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.penalize_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, points: u64) -> GuardedState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.reset(mut client: redis.Client, scope: str, identity: str, policy: BudgetPolicy) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.reset_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, expected_revision: u64) -> DynamicReset needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.reset_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, expected_revision: u64) -> DynamicReset needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.reset_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+fn blood_ratelimit.reset_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+struct blood_ratelimit.Budget { scope: str, identity: str, policy: BudgetPolicy, weight: u64 }
+struct blood_ratelimit.BudgetDecision { eligible: bool, remaining: u64, reset_ms: u64, retry_after_ms: u64 }
+struct blood_ratelimit.CombinedDecision { allowed: bool, retry_after_ms: u64, budgets: Vec<BudgetDecision> }
+struct blood_ratelimit.Decision { allowed: bool, remaining: u64, reset_ms: u64 }
+struct blood_ratelimit.DynamicDecision { policy: DynamicPolicy, quota: QuotaDecision }
+struct blood_ratelimit.DynamicExtendedDecision { policy: DynamicExtendedPolicy, quota: QuotaDecision }
+struct blood_ratelimit.DynamicExtendedInspection { policy: DynamicExtendedPolicy, quota: BudgetDecision }
+struct blood_ratelimit.DynamicExtendedPolicy { revision: u64, policy: ExtendedPolicy }
+struct blood_ratelimit.DynamicInspection { policy: DynamicPolicy, quota: BudgetDecision }
+struct blood_ratelimit.DynamicPolicy { revision: u64, limit: u64, window_ms: u64 }
+struct blood_ratelimit.ExactSlidingPolicy { limit: u64, window_ms: u64 }
+struct blood_ratelimit.FixedPolicy { limit: u64, window_ms: u64 }
+struct blood_ratelimit.GuardedDecision { quota: QuotaDecision, blocked_ms: u64 }
+struct blood_ratelimit.GuardedInspection { quota: BudgetDecision, blocked_ms: u64 }
+struct blood_ratelimit.GuardedState { remaining: u64, window_reset_ms: u64, blocked_ms: u64 }
+struct blood_ratelimit.Inspection { eligible: bool, retry_after_ms: u64, budgets: Vec<BudgetDecision> }
+struct blood_ratelimit.Metrics { .. }
+struct blood_ratelimit.PartialQuotaDecision { granted: u64, remaining: u64, reset_ms: u64, retry_after_ms: u64 }
+struct blood_ratelimit.QuotaDecision { allowed: bool, remaining: u64, reset_ms: u64, retry_after_ms: u64 }
+struct blood_ratelimit.RatePolicy { tokens: u64, period_ms: u64, burst: u64 }
+struct blood_ratelimit.SentinelEndpoint { host: str, port: u16 }
+struct blood_ratelimit.SlidingPolicy { limit: u64, window_ms: u64 }
+# package blood_ratelimit_http
+fn blood_ratelimit_http.rejection(result: Result<blood_ratelimit.QuotaDecision, blood_ratelimit.Error>) -> Option<http.Response>
+fn blood_ratelimit_http.rejection_combined(result: Result<blood_ratelimit.CombinedDecision, blood_ratelimit.Error>) -> Option<http.Response>
+fn blood_ratelimit_http.with_quota(move response: http.Response, decision: blood_ratelimit.QuotaDecision) -> http.Response
+# Compiler-visible public signatures and trait implementations
+impl Eq for blood_ratelimit.BudgetDecision
+impl Eq for blood_ratelimit.BudgetPolicy
+impl Eq for blood_ratelimit.Decision
+impl Eq for blood_ratelimit.DynamicDecision
+impl Eq for blood_ratelimit.DynamicExtendedDecision
+impl Eq for blood_ratelimit.DynamicExtendedInspection
+impl Eq for blood_ratelimit.DynamicExtendedPolicy
+impl Eq for blood_ratelimit.DynamicInspection
+impl Eq for blood_ratelimit.DynamicPolicy
+impl Eq for blood_ratelimit.DynamicReset
+impl Eq for blood_ratelimit.Error
+impl Eq for blood_ratelimit.ExactSlidingPolicy
+impl Eq for blood_ratelimit.ExtendedFields
+impl Eq for blood_ratelimit.ExtendedPolicy
+impl Eq for blood_ratelimit.ExtendedPolicyUpdate
+impl Eq for blood_ratelimit.FixedPolicy
+impl Eq for blood_ratelimit.GuardedDecision
+impl Eq for blood_ratelimit.GuardedInspection
+impl Eq for blood_ratelimit.GuardedOperation
+impl Eq for blood_ratelimit.GuardedResult
+impl Eq for blood_ratelimit.GuardedState
+impl Eq for blood_ratelimit.MetricOutcome
+impl Eq for blood_ratelimit.PartialQuotaDecision
+impl Eq for blood_ratelimit.PolicyUpdate
+impl Eq for blood_ratelimit.QuotaDecision
+impl Eq for blood_ratelimit.RatePolicy
+impl Eq for blood_ratelimit.ResetOutcome
+impl Eq for blood_ratelimit.SentinelEndpoint
+impl Eq for blood_ratelimit.SlidingPolicy
+impl Show for blood_ratelimit.BudgetDecision
+impl Show for blood_ratelimit.BudgetPolicy
+impl Show for blood_ratelimit.Decision
+impl Show for blood_ratelimit.DynamicDecision
+impl Show for blood_ratelimit.DynamicExtendedDecision
+impl Show for blood_ratelimit.DynamicExtendedInspection
+impl Show for blood_ratelimit.DynamicExtendedPolicy
+impl Show for blood_ratelimit.DynamicInspection
+impl Show for blood_ratelimit.DynamicPolicy
+impl Show for blood_ratelimit.DynamicReset
+impl Show for blood_ratelimit.Error
+impl Show for blood_ratelimit.ExactSlidingPolicy
+impl Show for blood_ratelimit.ExtendedPolicy
+impl Show for blood_ratelimit.ExtendedPolicyUpdate
+impl Show for blood_ratelimit.FixedPolicy
+impl Show for blood_ratelimit.GuardedDecision
+impl Show for blood_ratelimit.GuardedInspection
+impl Show for blood_ratelimit.GuardedResult
+impl Show for blood_ratelimit.GuardedState
+impl Show for blood_ratelimit.MetricOutcome
+impl Show for blood_ratelimit.PartialQuotaDecision
+impl Show for blood_ratelimit.PolicyUpdate
+impl Show for blood_ratelimit.QuotaDecision
+impl Show for blood_ratelimit.RatePolicy
+impl Show for blood_ratelimit.ResetOutcome
+impl Show for blood_ratelimit.SlidingPolicy
+pub enum blood_ratelimit.BudgetPolicy
+pub enum blood_ratelimit.DynamicReset
+pub enum blood_ratelimit.Error
+pub enum blood_ratelimit.ExtendedPolicy
+pub enum blood_ratelimit.ExtendedPolicyUpdate
+pub enum blood_ratelimit.MetricOutcome
+pub enum blood_ratelimit.PolicyUpdate
+pub enum blood_ratelimit.ResetOutcome
+pub fn blood_ratelimit.MetricOutcome.from_combined(result: Result<CombinedDecision, Error>) -> MetricOutcome
+pub fn blood_ratelimit.MetricOutcome.from_decision(result: Result<Decision, Error>) -> MetricOutcome
+pub fn blood_ratelimit.MetricOutcome.from_error(error: Error) -> MetricOutcome
+pub fn blood_ratelimit.MetricOutcome.from_quota(result: Result<QuotaDecision, Error>) -> MetricOutcome
+pub fn blood_ratelimit.MetricOutcome.label(outcome: MetricOutcome) -> str
+pub fn blood_ratelimit.Metrics.count(metrics: Metrics, outcome: MetricOutcome) -> u64
+pub fn blood_ratelimit.Metrics.new() -> Metrics
+pub fn blood_ratelimit.Metrics.record(mut metrics: Metrics, outcome: MetricOutcome)
+pub fn blood_ratelimit.block_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, duration_ms: u64) -> GuardedState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.cluster_slot(budget: Budget) -> u16 fails { Error }
+pub fn blood_ratelimit.cluster_slot_all(budgets: [Budget]) -> u16 fails { Error }
+pub fn blood_ratelimit.cluster_slot_dynamic(scope: str, policy_id: str, identity: str) -> u16 fails { Error }
+pub fn blood_ratelimit.cluster_slot_dynamic_extended(scope: str, policy_id: str, identity: str) -> u16 fails { Error }
+pub fn blood_ratelimit.cluster_slot_exact_sliding(scope: str, identity: str, policy: ExactSlidingPolicy) -> u16 fails { Error }
+pub fn blood_ratelimit.configure_dynamic(mut client: redis.Client, scope: str, policy_id: str, expected_revision: u64, limit: u64, window_ms: u64) -> PolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.configure_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, expected_revision: u64, policy: ExtendedPolicy) -> ExtendedPolicyUpdate needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.connect_verified(config: redis.Config, move roots: tls.TrustStore) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64) -> Decision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_all(mut client: redis.Client, budgets: [Budget]) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_all_cluster(mut client: redis.Client, budgets: [Budget]) -> CombinedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicExtendedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, weight: u64) -> GuardedDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_rate(mut client: redis.Client, scope: str, identity: str, policy: RatePolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_rate_at_most(mut client: redis.Client, scope: str, identity: str, policy: RatePolicy, requested: u64) -> PartialQuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_sliding(mut client: redis.Client, scope: str, identity: str, policy: SlidingPolicy, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.consume_weighted(mut client: redis.Client, scope: str, identity: str, limit: u64, window_ms: u64, weight: u64) -> QuotaDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.discover_sentinel_primary(mut sentinel: redis.Client, master_name: str, trusted_endpoints: [SentinelEndpoint]) -> SentinelEndpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.get_dynamic_extended_policy(mut client: redis.Client, scope: str, policy_id: str) -> DynamicExtendedPolicy needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.get_dynamic_policy(mut client: redis.Client, scope: str, policy_id: str) -> DynamicPolicy needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.observe_primary(mut client: redis.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.peek(mut client: redis.Client, budget: Budget) -> BudgetDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.peek_all(mut client: redis.Client, budgets: [Budget]) -> Inspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.peek_all_cluster(mut client: redis.Client, budgets: [Budget]) -> Inspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.peek_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.peek_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, weight: u64) -> DynamicExtendedInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.peek_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy, weight: u64) -> BudgetDecision needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.peek_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, weight: u64) -> GuardedInspection needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.penalize_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy, points: u64) -> GuardedState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.reset(mut client: redis.Client, scope: str, identity: str, policy: BudgetPolicy) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.reset_dynamic(mut client: redis.Client, scope: str, policy_id: str, identity: str, expected_revision: u64) -> DynamicReset needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.reset_dynamic_extended(mut client: redis.Client, scope: str, policy_id: str, identity: str, expected_revision: u64) -> DynamicReset needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.reset_exact_sliding(mut client: redis.Client, scope: str, identity: str, policy: ExactSlidingPolicy) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit.reset_guarded(mut client: redis.Client, scope: str, identity: str, policy: FixedPolicy) -> ResetOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+pub fn blood_ratelimit_http.rejection(result: Result<blood_ratelimit.QuotaDecision, blood_ratelimit.Error>) -> Option<http.Response>
+pub fn blood_ratelimit_http.rejection_combined(result: Result<blood_ratelimit.CombinedDecision, blood_ratelimit.Error>) -> Option<http.Response>
+pub fn blood_ratelimit_http.with_quota(move response: http.Response, decision: blood_ratelimit.QuotaDecision) -> http.Response
+pub struct blood_ratelimit.Budget
+pub struct blood_ratelimit.BudgetDecision
+pub struct blood_ratelimit.CombinedDecision
+pub struct blood_ratelimit.Decision
+pub struct blood_ratelimit.DynamicDecision
+pub struct blood_ratelimit.DynamicExtendedDecision
+pub struct blood_ratelimit.DynamicExtendedInspection
+pub struct blood_ratelimit.DynamicExtendedPolicy
+pub struct blood_ratelimit.DynamicInspection
+pub struct blood_ratelimit.DynamicPolicy
+pub struct blood_ratelimit.ExactSlidingPolicy
+pub struct blood_ratelimit.FixedPolicy
+pub struct blood_ratelimit.GuardedDecision
+pub struct blood_ratelimit.GuardedInspection
+pub struct blood_ratelimit.GuardedState
+pub struct blood_ratelimit.Inspection
+pub struct blood_ratelimit.Metrics
+pub struct blood_ratelimit.PartialQuotaDecision
+pub struct blood_ratelimit.QuotaDecision
+pub struct blood_ratelimit.RatePolicy
+pub struct blood_ratelimit.SentinelEndpoint
+pub struct blood_ratelimit.SlidingPolicy
