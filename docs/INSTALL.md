@@ -1,6 +1,6 @@
 # Installation
 
-The v0.9.0 experimental candidate's `blood_ratelimit` and `blood_ratelimit_http` are source packages. They are not a compiled executable or a registry upload. No v0.9.0 release tag is implied; install the exact reviewed commit until it exists. Use Blood 0.0.30 and an immutable revision, plus a supported native compiler if running native tests or building an application. These manifests are the same capability layout verified by [the standalone consumer smoke test](../scripts/consumer-smoke.sh). Replace every `REVIEWED_COMMIT_SHA` placeholder with the same full, reviewed Git commit SHA (the commit of the release tag when published).
+The v1.0.0-rc.1 experimental release candidate's `blood_ratelimit` and `blood_ratelimit_http` are source packages. They are not a compiled executable or a registry upload. No published v1.0.0-rc.1 release tag is implied; install the exact reviewed commit until it exists. Use Blood 0.0.30 and an immutable revision, plus a supported native compiler if running native tests or building an application. These manifests are the same capability layout verified by [the standalone consumer smoke test](../scripts/consumer-smoke.sh). Replace every `REVIEWED_COMMIT_SHA` placeholder with the same full, reviewed Git commit SHA (the commit of the release tag when published).
 
 ## Core only
 

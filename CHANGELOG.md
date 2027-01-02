@@ -1,6 +1,9 @@
 # Changelog
 
-## 0.9.0 (experimental; unreleased)
+## 1.0.0-rc.1 (experimental release candidate)
+
+- Freeze the reviewed public API and Redis storage contract; this is a release candidate, not a stable or production-ready release. The 0.9.0 development work below is included.
+- Add pinned accepted-path Node, Go and Rust reference verification with explicit limitations, and require exact candidate compatibility, capacity and endurance evidence before publication.
 
 - Add an opt-in bounded weighted exact sliding-window log, separate v5 key family, read-only inspection, exact scoped reset and pure Cluster slot calculation. The existing approximate v3 counter and all v1–v4 APIs and data remain unchanged.
 - The exact API is standalone, not a combined-budget policy. Caps: 1,024 whole units, 24-hour window and 22,528 encoded bytes per budget. No silent migration, replay or durable failover claim.
