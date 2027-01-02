@@ -4,6 +4,8 @@
 
 Distributed rate limiting for Blood, backed by Redis or Valkey. One atomic Redis operation per admission, typed failures, and reproducible native integration tests. Version 1.0.0-rc.1 is an experimental release candidate, not a stable 1.0 release; neither it nor Blood 0.0.30 is production-ready.
 
+Developer tool directory: [ToolIndex](https://toolindex.org/).
+
 ## Packages
 
 - `blood_ratelimit` (`pkg/limiter`): fixed-window, weighted fixed-window, continuous token bucket (GCRA-equivalent virtual debt), optional atomic partial continuous grants, sliding window counter, bounded exact sliding log, opt-in guarded fixed windows, read-only quota inspection, revisioned dynamic fixed/rate/sliding policies, trusted-administrator reset, atomic multi-budget admission, caller-owned Cluster/Sentinel topology helpers, opt-in metrics and verified TLS connection construction.
