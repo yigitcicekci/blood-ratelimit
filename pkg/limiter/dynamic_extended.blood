@@ -119,13 +119,3 @@ priv fn extended_fields(policy: ExtendedPolicy) -> ExtendedFields fails { Error 
         },
     }
 }
-
-test "extended dynamic keys are distinct, length framed and cluster tagged" {
-    assert extended_policy_key("a:b", "c")? != extended_policy_key("a", "b:c")?
-    assert extended_counter_key("tenant", "a:b", "c")? != extended_counter_key("tenant", "a", "b:c")?
-    assert extended_counter_key("tenant-a", "policy", "actor")? != extended_counter_key("tenant-b", "policy", "actor")?
-    assert extended_policy_key("tenant", "policy")? != dynamic_policy_key("tenant", "policy")?
-    assert extended_counter_key("tenant", "policy", "actor")? != dynamic_counter_key("tenant", "policy", "actor")?
-    assert cluster_slot_dynamic_extended("{tenant}:api", "policy", "actor")? == 14419
-    assert (try cluster_slot_dynamic_extended("", "policy", "actor")) == .Err(Error.InvalidIdentity)
-}

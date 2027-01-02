@@ -1,0 +1,19 @@
+namespace blood_ratelimit
+
+test "guarded script digest matches exact source bytes" {
+    assert std.text.to_hex(std.crypto.sha1(std.bytes.of_str(GUARDED)).to_vec()) == GUARDED_SHA
+}
+
+test "guarded repository validates reply eligibility, deadlines and admin effect" {
+    let policy = FixedPolicy { limit: 10, window_ms: 1000 }
+    assert decode_guarded_reply(.Array([.Int(1), .Int(10), .Int(0), .Int(0), .Int(0)]), policy, 2, .Peek)?.eligible
+    assert decode_guarded_reply(.Array([.Int(1), .Int(8), .Int(1000), .Int(0), .Int(0)]), policy, 2, .Consume)?.eligible
+    let blocked = decode_guarded_reply(.Array([.Int(0), .Int(10), .Int(0), .Int(500), .Int(500)]), policy, 1, .Consume)?
+    assert !blocked.eligible && blocked.state.blocked_ms == 500 && blocked.retry_ms == 500
+    assert (try decode_guarded_reply(.Array([.Int(1), .Int(10), .Int(0), .Int(500), .Int(0)]), policy, 1, .Peek)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(1), .Int(10), .Int(0), .Int(0), .Int(0)]), policy, 1, .Consume)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(0), .Int(0), .Int(1000), .Int(500), .Int(500)]), policy, 1, .Consume)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(0), .Int(2), .Int(0), .Int(500), .Int(0)]), policy, 100, .Block)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(0), .Int(10), .Int(0), .Int(500), .Int(0)]), policy, 900, .Block)) == .Err(Error.InvalidState)
+    assert (try decode_guarded_reply(.Array([.Int(0), .Int(1), .Int(1000), .Int(0), .Int(0)]), policy, 20, .Penalize)) == .Err(Error.InvalidState)
+}

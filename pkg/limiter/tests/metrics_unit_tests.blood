@@ -1,0 +1,71 @@
+namespace blood_ratelimit
+
+test "metrics classify permitted denied and all typed failures" {
+    let allowed = QuotaDecision { allowed: true, remaining: 2, reset_ms: 1000, retry_after_ms: 0 }
+    let denied = QuotaDecision { allowed: false, remaining: 2, reset_ms: 1000, retry_after_ms: 500 }
+    let legacy = Decision { allowed: true, remaining: 0, reset_ms: 1000 }
+    assert MetricOutcome.from_decision(.Ok(legacy)) == .Allowed
+    assert MetricOutcome.from_quota(.Ok(allowed)) == .Allowed
+    assert MetricOutcome.from_quota(.Ok(denied)) == .Denied
+    assert MetricOutcome.from_quota(.Err(Error.InvalidPolicy)) == .InvalidPolicy
+    assert MetricOutcome.from_quota(.Err(Error.InvalidIdentity)) == .InvalidIdentity
+    assert MetricOutcome.from_quota(.Err(Error.Unavailable)) == .Unavailable
+    assert MetricOutcome.from_quota(.Err(Error.InvalidState)) == .InvalidState
+    assert MetricOutcome.from_decision(.Err(Error.InvalidState)) == .InvalidState
+}
+
+test "metrics fixed labels, independent saturating counters and bounded size" {
+    let outcomes: [MetricOutcome; 6] = [.Allowed, .Denied, .InvalidPolicy, .InvalidIdentity, .Unavailable, .InvalidState]
+    let names: [str; 6] = ["allowed", "denied", "invalid_policy", "invalid_identity", "unavailable", "invalid_state"]
+    let metrics = Metrics.new()
+    for i in 0..6 {
+        let outcome = outcomes[i]
+        assert outcome.label() == names[i]
+        assert metrics.count(outcome) == 0
+        for _ in 0..(i + 1) { metrics.record(outcome) }
+    }
+    for i in 0..6 {
+        assert metrics.count(outcomes[i]) == i + 1
+    }
+    metrics.counts[metric_index(.Denied)] = std.u64.MAX
+    metrics.record(.Denied)
+    assert metrics.count(.Denied) == std.u64.MAX
+    assert metrics.count(.Allowed) == 1
+    assert std.mem.size_of<Metrics>() == 48
+    let independent = Metrics.new()
+    assert independent.count(.Denied) == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_metric_without_allocations(mut metrics: Metrics, result: Result<QuotaDecision, Error>) -> str {
+    let outcome = MetricOutcome.from_quota(result)
+    metrics.record(outcome)
+    outcome.label()
+}
+
+test "metrics recording and redacted label require no heap allocation" {
+    let metrics = Metrics.new()
+    let allowed = QuotaDecision { allowed: true, remaining: 99, reset_ms: 1000, retry_after_ms: 0 }
+    for _ in 0..1000 {
+        assert record_metric_without_allocations(mut metrics, .Ok(allowed)) == "allowed"
+        assert record_metric_without_allocations(mut metrics, .Err(Error.Unavailable)) == "unavailable"
+    }
+    assert metrics.count(.Allowed) == 1000
+    assert metrics.count(.Unavailable) == 1000
+}
+
+@budget(max_heap_allocs: 0)
+priv fn classify_combined_without_allocations(result: Result<CombinedDecision, Error>) -> MetricOutcome {
+    MetricOutcome.from_combined(result)
+}
+
+test "metrics combined classifier reads only aggregate outcome" {
+    let budgets = [BudgetDecision { eligible: true, remaining: 3, reset_ms: 1000, retry_after_ms: 0 }].to_vec()
+    let result: Result<CombinedDecision, Error> = .Ok(CombinedDecision { allowed: true, retry_after_ms: 0, budgets: move budgets })
+    assert classify_combined_without_allocations(result) == .Allowed
+    let .Ok(d) = result else {
+        assert false
+        return
+    }
+    assert d.budgets.len() == 1
+}

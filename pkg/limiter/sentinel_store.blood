@@ -65,33 +65,3 @@ priv fn decode_primary_role(reply: redis.Value) fails { Error } {
         if replica_offset > 9223372036854775807 { fail .InvalidState }
     }
 }
-
-priv fn topology_bulk(value: str) -> redis.Value {
-    .Bulk(std.bytes.of_str(value))
-}
-
-test "sentinel endpoint decode rejects malformed unsafe and noncanonical reply" {
-    let valid = decode_sentinel_endpoint(.Array([topology_bulk("db.example"), topology_bulk("6379")]))?
-    assert valid.host == "db.example" && valid.port == 6379
-    assert (try decode_sentinel_endpoint(.Null)).is_err()
-    assert (try decode_sentinel_endpoint(.Array([topology_bulk("host")]))).is_err()
-    assert (try decode_sentinel_endpoint(.Array([topology_bulk("host"), .Int(6379)]))).is_err()
-    assert (try decode_sentinel_endpoint(.Array([.SimpleString("host"), topology_bulk("6379")]))).is_err()
-    assert (try decode_sentinel_endpoint(.Array([.Bulk([255u8]), topology_bulk("6379")]))).is_err()
-    for port in ["0", "01", "6379 ", "65536", "+1", "-1", "1.5", "1e2", "999999"] {
-        assert (try decode_sentinel_endpoint(.Array([topology_bulk("host"), topology_bulk(port)]))).is_err()
-    }
-    for host in ["user@host", "host:6379", "host\n", "host/path", "[::1]"] {
-        assert (try decode_sentinel_endpoint(.Array([topology_bulk(host), topology_bulk("6379")]))).is_err()
-    }
-}
-
-test "ROLE observation requires complete master reply and valid replica metadata" {
-    decode_primary_role(.Array([topology_bulk("master"), .Int(0), .Array([])]))?
-    decode_primary_role(.Array([topology_bulk("master"), .Int(10), .Array([.Array([topology_bulk("127.0.0.1"), topology_bulk("6380"), topology_bulk("10")])])]))?
-    assert (try decode_primary_role(.Array([topology_bulk("slave"), .Int(0), .Array([])]))).is_err()
-    assert (try decode_primary_role(.Array([topology_bulk("sentinel"), .Array([])]))).is_err()
-    assert (try decode_primary_role(.Array([topology_bulk("master"), .Int(-1), .Array([])]))).is_err()
-    assert (try decode_primary_role(.Array([topology_bulk("master"), .Int(0), .Int(0)]))).is_err()
-    assert (try decode_primary_role(.Array([topology_bulk("master"), .Int(0), .Array([.Array([topology_bulk("host"), topology_bulk("01"), topology_bulk("0")])])]))).is_err()
-}

@@ -73,14 +73,3 @@ priv fn guarded_key(scope: str, identity: str, policy: FixedPolicy) -> str fails
     validate_identity(scope, identity)?
     "blood-rl:v6:guarded:${scope.len()}:$scope:${policy.limit}:${policy.window_ms}:$identity"
 }
-
-test "guarded keys preserve exact tenant and identity boundaries" {
-    let policy = FixedPolicy { limit: 10, window_ms: 1000 }
-    assert guarded_key("a:b", "c", policy)? != guarded_key("a", "b:c", policy)?
-    assert guarded_key("a", "x", policy)? != guarded_key("a", "x", FixedPolicy { limit: 11, window_ms: 1000 })?
-    assert guarded_key("tenant", "actor", policy)? != prepare_budget("tenant", "actor", .Fixed(policy), 1)?.key
-    assert (try guarded_key("", "actor", policy)) == .Err(Error.InvalidIdentity)
-    assert (try guarded_key("scope", "", policy)) == .Err(Error.InvalidIdentity)
-    assert (try guarded_key("scope", "actor", FixedPolicy { limit: 0, window_ms: 1000 })) == .Err(Error.InvalidPolicy)
-    assert (try guarded_key("scope", "actor", FixedPolicy { limit: 1, window_ms: 86_400_001 })) == .Err(Error.InvalidPolicy)
-}

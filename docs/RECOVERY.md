@@ -12,7 +12,7 @@ With a pinned Blood native toolchain and owned test Redis/Valkey executables:
 
 ```sh
 blood build load_probe.recovery.main --release -o build/recovery-probe --frozen
-python3 scripts/recovery-integration.py --backend "$REDIS_SERVER" \
+python3 tests/integration/recovery-integration.py --backend "$REDIS_SERVER" \
   --cli "$REDIS_CLI" --binary "$PWD/build/recovery-probe"
 ```
 

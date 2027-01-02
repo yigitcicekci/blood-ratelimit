@@ -92,8 +92,8 @@ jobs:
         shell: bash
         run: |
           bash scripts/verify-integration.sh
-          python3 scripts/topology-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/topology-probe"
-          python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe" --seconds 120
+          python3 tests/integration/topology-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/topology-probe"
+          python3 tests/integration/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe" --seconds 120
       - name: Verify v0.7 quota state across rolling upgrade and rollback
         shell: bash
         env:
@@ -111,9 +111,9 @@ jobs:
             blood build load_probe.main --release -o "$RUNNER_TEMP/blood-v07-load-probe" --frozen
             git diff --exit-code -- package.lock
           )
-          python3 scripts/upgrade-compat.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --old-binary "$RUNNER_TEMP/blood-v07-load-probe" --candidate-binary "$PWD/build/load-probe"
+          python3 tests/integration/upgrade-compat.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --old-binary "$RUNNER_TEMP/blood-v07-load-probe" --candidate-binary "$PWD/build/load-probe"
           blood build load_probe.partial.main --release -o build/partial-probe --frozen
-          python3 scripts/partial-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/partial-probe" --old-binary "$RUNNER_TEMP/blood-v07-load-probe"
+          python3 tests/integration/partial-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/partial-probe" --old-binary "$RUNNER_TEMP/blood-v07-load-probe"
       - name: Verify standalone consumers from exact Git commit
         if: matrix.backend == 'redis'
         shell: bash

@@ -363,8 +363,8 @@ blood build tls_probe.main --release -o build/tls-probe
 blood build tls_probe.main --release -o build/tls-probe --frozen
 export REDIS_SERVER="$(command -v redis-server)" REDIS_CLI="$(command -v redis-cli)"
 bash scripts/verify-integration.sh
-python3 scripts/topology-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/topology-probe"
-python3 scripts/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe" --seconds 120
+python3 tests/integration/topology-integration.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/topology-probe"
+python3 tests/integration/soak.py --backend "$REDIS_SERVER" --cli "$REDIS_CLI" --binary "$PWD/build/load-probe" --seconds 120
 ```
 
 Use the corresponding `valkey-server` and `valkey-cli` paths for Valkey. The harness owns fresh loopback servers, verifies their process IDs, uses ephemeral test certificates, tests native HTTP sockets and stops the disposable server to exercise 503. Do not run the integration suite against live services.

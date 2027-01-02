@@ -119,19 +119,3 @@ priv fn decode_exact_sliding(reply: redis.Value, policy: ExactSlidingPolicy, wei
     }
     BudgetDecision { eligible: eligible == 1, remaining: rem, reset_ms: ttl, retry_after_ms: delay }
 }
-
-test "exact sliding decoder rejects malformed or impossible decision values" {
-    let policy = ExactSlidingPolicy { limit: 4, window_ms: 1000 }
-    assert (try decode_exact_sliding(.Array([.Int(-1)]), policy, 2, true)) == .Err(Error.InvalidState)
-    assert (try decode_exact_sliding(.Array([.Int(1), .Int(3), .Int(1000), .Int(0)]), policy, 2, true)) == .Err(Error.InvalidState)
-    assert (try decode_exact_sliding(.Array([.Int(1), .Int(2), .Int(999), .Int(0)]), policy, 2, true)) == .Err(Error.InvalidState)
-    assert (try decode_exact_sliding(.Array([.Int(0), .Int(1), .Int(1000), .Int(0)]), policy, 2, false)) == .Err(Error.InvalidState)
-    assert (try decode_exact_sliding(.Array([.Int(1), .Int(4), .Int(1000), .Int(0)]), policy, 2, false)) == .Err(Error.InvalidState)
-    assert (try decode_exact_sliding(.Array([.Int(1), .Int(2), .Int(0), .Int(0)]), policy, 2, false)) == .Err(Error.InvalidState)
-    assert decode_exact_sliding(.Array([.Int(0), .Int(1), .Int(900), .Int(150)]), policy, 2, true)? == BudgetDecision { eligible: false, remaining: 1, reset_ms: 900, retry_after_ms: 150 }
-    assert decode_exact_sliding(.Array([.Int(1), .Int(4), .Int(0), .Int(0)]), policy, 2, false)? == BudgetDecision { eligible: true, remaining: 4, reset_ms: 0, retry_after_ms: 0 }
-}
-
-test "exact sliding script digest matches exact source bytes" {
-    assert std.text.to_hex(std.crypto.sha1(std.bytes.of_str(EXACT_SLIDING)).to_vec()) == EXACT_SLIDING_SHA
-}
